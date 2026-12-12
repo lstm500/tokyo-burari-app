@@ -1,3 +1,4 @@
+# v654: Nearby search: replace failing kumi Overpass with private.coffee, readable non-JSON errors, failures not cached, Google error shown.
 # v653: Raise BGM during voice playback from 40 to 55; lower voice RMS target from 0.14 to 0.13.
 # v652: Measure each complete voice clip before replay; fixed per-clip gain, bounded private cache and preparation concurrency.
 # v651: Improve voice audibility: approximately +3 dB RMS target and lower BGM during photo voice playback.
@@ -8046,8 +8047,46 @@ def _nearby_shortlist_safe_place(place):
     allowed = ("id","name","kind","category","latitude","longitude","distance_m","walk_minutes","opening_hours","address","provider")
     return {key: place.get(key) for key in allowed if key in place}
 
-@st.cache_data(ttl=60, show_spinner=False)
+class _NearbyOverpassUnavailableV654(Exception):
+    """Raised inside the cached search so a failure is never cached."""
+
+
 def search_nearby_quick_stops(latitude, longitude, kind, subkind, radius_m):
+    # v654: failures are not cached, so "もう一度お試し" really retries.
+    try:
+        return _search_nearby_quick_stops_cached_v654(latitude, longitude, kind, subkind, radius_m)
+    except _NearbyOverpassUnavailableV654 as exc:
+        return {
+            "places": [],
+            "error": "周辺検索サービスにつながりませんでした。少し時間をおいてもう一度お試しください。",
+            "detail": str(exc)[:400],
+            "provider": "OpenStreetMap",
+        }
+
+
+def _nearby_overpass_read_json_v654(response):
+    """Decode an Overpass body; describe empty/HTML bodies instead of a bare JSONDecodeError."""
+    status = getattr(response, "status", None) or getattr(response, "code", None)
+    content_type = str(response.headers.get("Content-Type") or "")
+    text = response.read().decode("utf-8", errors="replace")
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError(f"HTTP {status} 空の応答（{content_type or 'Content-Type不明'}）")
+    if not stripped.startswith("{"):
+        snippet = re.sub(r"<[^>]+>", " ", stripped)
+        snippet = re.sub(r"\s+", " ", snippet).strip()[:120]
+        raise ValueError(f"HTTP {status} JSON以外の応答（{content_type or 'Content-Type不明'}）: {snippet}")
+    data = json.loads(stripped)
+    if not isinstance(data, dict) or not isinstance(data.get("elements"), list):
+        raise ValueError(f"HTTP {status} Overpassの応答形式を確認できませんでした")
+    remark = str(data.get("remark") or "").strip()
+    if remark and not data.get("elements"):
+        raise ValueError("Overpass処理エラー: " + remark[:160])
+    return data
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _search_nearby_quick_stops_cached_v654(latitude, longitude, kind, subkind, radius_m):
     try:
         latitude = round(float(latitude), 5)
         longitude = round(float(longitude), 5)
@@ -8058,13 +8097,16 @@ def search_nearby_quick_stops(latitude, longitude, kind, subkind, radius_m):
     selectors = _nearby_overpass_selectors(kind, subkind, radius_m, latitude, longitude)
     query = "[out:json][timeout:9];(" + "".join(selectors) + ");out center tags;"
     payload = urlencode({"data": query}).encode("utf-8")
+    # v654: overpass.kumi.systems returned non-JSON bodies ("Expecting value").
+    # Use the same secondary instance as the v630 bakery search.
     endpoints = (
         "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
     )
     data = None
-    last_error = ""
+    errors = []
     for endpoint in endpoints:
+        host = urlparse(endpoint).netloc
         req = Request(
             endpoint,
             data=payload,
@@ -8073,23 +8115,21 @@ def search_nearby_quick_stops(latitude, longitude, kind, subkind, radius_m):
                 "Accept": "application/json",
                 "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             },
+            method="POST",
         )
         try:
             with _diag_invoke_v640('http:search_nearby_quick_stops:L7910', lambda: (urlopen(req, timeout=7.5))) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            if isinstance(data, dict):
-                break
+                data = _nearby_overpass_read_json_v654(response)
+            break
+        except HTTPError as exc:
+            errors.append(f"{host}: HTTP {exc.code} {exc.reason}")
+            data = None
         except Exception as exc:
-            last_error = str(exc)
+            errors.append(f"{host}: {type(exc).__name__}: {exc}")
             data = None
 
     if not isinstance(data, dict):
-        return {
-            "places": [],
-            "error": "周辺検索サービスにつながりませんでした。少し時間をおいてもう一度お試しください。",
-            "detail": last_error[:240],
-            "provider": "OpenStreetMap",
-        }
+        raise _NearbyOverpassUnavailableV654(" / ".join(errors) or "応答なし")
 
     places = []
     seen = set()
@@ -39763,6 +39803,13 @@ def page_nearby():
             ) if GOOGLE_PLACES_API_KEY else None
             if not live_result or live_result.get("error"):
                 fallback = search_nearby_quick_stops(search_latitude, search_longitude, kind, subkind, radius_m)
+                if fallback.get("error") and live_result and live_result.get("error"):
+                    # v654: show why the Google search failed too, not only the OSM fallback.
+                    google_detail = str(live_result.get("detail") or live_result.get("error") or "")
+                    fallback["detail"] = (
+                        "Google Places: " + google_detail[:240]
+                        + "\nOpenStreetMap: " + str(fallback.get("detail") or "")
+                    )
                 if not fallback.get("error"):
                     google_unavailable = not GOOGLE_PLACES_API_KEY or bool(live_result and live_result.get("error"))
                     if live_result and live_result.get("error"):
