@@ -1,3 +1,4 @@
+# v655: Toilet/help searches use the same Overpass list (private.coffee, overpass-api.de, VK) with readable errors.
 # v654: Nearby search: replace failing kumi Overpass with private.coffee, readable non-JSON errors, failures not cached, Google error shown.
 # v653: Raise BGM during voice playback from 40 to 55; lower voice RMS target from 0.14 to 0.13.
 # v652: Measure each complete voice clip before replay; fixed per-clip gain, bounded private cache and preparation concurrency.
@@ -8047,6 +8048,16 @@ def _nearby_shortlist_safe_place(place):
     allowed = ("id","name","kind","category","latitude","longitude","distance_m","walk_minutes","opening_hours","address","provider")
     return {key: place.get(key) for key in allowed if key in place}
 
+# v655: kumi.systems is the old name of private.coffee and no longer returns JSON.
+# overpass-api.de is slow/overloaded for interactive use, so it is the second choice.
+# VK Maps is a third public instance (no request limit per the OSM wiki).
+OVERPASS_ENDPOINTS_V655 = (
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://maps.vk.com/osm/tools/overpass/api/interpreter",
+)
+
+
 class _NearbyOverpassUnavailableV654(Exception):
     """Raised inside the cached search so a failure is never cached."""
 
@@ -8097,12 +8108,7 @@ def _search_nearby_quick_stops_cached_v654(latitude, longitude, kind, subkind, r
     selectors = _nearby_overpass_selectors(kind, subkind, radius_m, latitude, longitude)
     query = "[out:json][timeout:9];(" + "".join(selectors) + ");out center tags;"
     payload = urlencode({"data": query}).encode("utf-8")
-    # v654: overpass.kumi.systems returned non-JSON bodies ("Expecting value").
-    # Use the same secondary instance as the v630 bakery search.
-    endpoints = (
-        "https://overpass-api.de/api/interpreter",
-        "https://overpass.private.coffee/api/interpreter",
-    )
+    endpoints = OVERPASS_ENDPOINTS_V655
     data = None
     errors = []
     for endpoint in endpoints:
@@ -9228,10 +9234,7 @@ def _toilet_overpass_fetch(query, *, timeout=3.6, one_endpoint=False):
     the wait is shorter, and a second endpoint is tried automatically.
     """
     payload = urlencode({"data": query}).encode("utf-8")
-    endpoints = [
-        "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter",
-    ]
+    endpoints = list(OVERPASS_ENDPOINTS_V655)
     if one_endpoint:
         endpoints = endpoints[:1]
     errors = []
@@ -9244,15 +9247,18 @@ def _toilet_overpass_fetch(query, *, timeout=3.6, one_endpoint=False):
                 "Accept": "application/json",
                 "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             },
+            method="POST",
         )
+        host = urlparse(endpoint).netloc
         try:
             with _diag_invoke_v640('http:_toilet_overpass_fetch:L9041', lambda: (urlopen(req, timeout=float(timeout)))) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            if isinstance(data, dict):
-                return data, ""
+                data = _nearby_overpass_read_json_v654(response)
+            return data, ""
+        except HTTPError as exc:
+            errors.append(f"{host}: HTTP {exc.code} {exc.reason}"[:120])
         except Exception as exc:
-            errors.append(str(exc)[:120])
-    return None, " / ".join(errors[-2:])
+            errors.append(f"{host}: {type(exc).__name__}: {exc}"[:120])
+    return None, " / ".join(errors[-3:])
 
 
 def _toilet_place_from_osm_element(element, latitude, longitude, radius_m):
@@ -38362,10 +38368,7 @@ def _help_osm_search_v523(latitude, longitude):
     )
     payload_bytes = urlencode({"data": query}).encode("utf-8")
     payload = None
-    for endpoint in (
-        "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter",
-    ):
+    for endpoint in OVERPASS_ENDPOINTS_V655:
         req = Request(
             endpoint,
             data=payload_bytes,
@@ -38378,9 +38381,8 @@ def _help_osm_search_v523(latitude, longitude):
         )
         try:
             with _diag_invoke_v640('http:_help_osm_search_v523:L37719', lambda: (urlopen(req, timeout=8.0))) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            if isinstance(payload, dict):
-                break
+                payload = _nearby_overpass_read_json_v654(response)
+            break
         except Exception:
             payload = None
     if not isinstance(payload, dict):
