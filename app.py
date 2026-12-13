@@ -1,4 +1,4 @@
-# v655: Toilet/help searches use the same Overpass list (private.coffee, overpass-api.de, VK) with readable errors.
+# v655: Toilet/help searches use the same Overpass list (private.coffee, overpass-api.de, VK) with readable errors; failed toilet searches are not cached.
 # v654: Nearby search: replace failing kumi Overpass with private.coffee, readable non-JSON errors, failures not cached, Google error shown.
 # v653: Raise BGM during voice playback from 40 to 55; lower voice RMS target from 0.14 to 0.13.
 # v652: Measure each complete voice clip before replay; fixed per-clip gain, bounded private cache and preparation concurrency.
@@ -9424,8 +9424,29 @@ def _toilet_place_from_osm_element(element, latitude, longitude, radius_m):
         "public_confidence": public_confidence,
     }
 
+class _ToiletSearchFailedV655(Exception):
+    def __init__(self, result):
+        super().__init__(str((result or {}).get("error") or ""))
+        self.result = result
+
+
+def search_nearby_toilets(*args, **kwargs):
+    # v655: failed searches are not cached for 5 minutes, so a retry really retries.
+    try:
+        return _search_nearby_toilets_cached_v655(*args, **kwargs)
+    except _ToiletSearchFailedV655 as exc:
+        return exc.result
+
+
 @st.cache_data(ttl=300, show_spinner=False)
-def search_nearby_toilets(
+def _search_nearby_toilets_cached_v655(*args, **kwargs):
+    result = _search_nearby_toilets_impl_v655(*args, **kwargs)
+    if isinstance(result, dict) and result.get("error") and not result.get("places"):
+        raise _ToiletSearchFailedV655(result)
+    return result
+
+
+def _search_nearby_toilets_impl_v655(
     latitude,
     longitude,
     radius_m,
