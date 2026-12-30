@@ -1,3 +1,4 @@
+# v654: Single-tap GPS searches, explicit station mode and retryable geocoding.
 # v653: Raise BGM during voice playback from 40 to 55; lower voice RMS target from 0.14 to 0.13.
 # v652: Measure each complete voice clip before replay; fixed per-clip gain, bounded private cache and preparation concurrency.
 # v651: Improve voice audibility: approximately +3 dB RMS target and lower BGM during photo voice playback.
@@ -6481,11 +6482,29 @@ def _get_gps_settings_component():
     return gps_settings_component
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def geocode_nearby_place_text(place_text):
-    query = str(place_text or "").strip()
+def _search_place_v654(text):
+    query = str(text or "").strip()
     if not query:
         return None
+    if query in PHOTO_LEGACY_STATIONS_V296:
+        lat, lon = PHOTO_LEGACY_STATIONS_V296[query]
+        return dict(source="manual", latitude=lat, longitude=lon, place_label=query,
+                    accuracy_m=None, measured_at=now_jst().isoformat())
+    return geocode_nearby_place_text(query)
+
+
+def geocode_nearby_place_text(place_text):
+    try:
+        return _cached_place_v654(str(place_text or "").strip())
+    except LookupError:
+        return None
+
+
+@st.cache_data(ttl=86400, show_spinner=False, max_entries=512)
+def _cached_place_v654(place_text):
+    query = str(place_text or "").strip()
+    if not query:
+        raise LookupError("place unavailable")
     params = urlencode(
         {
             "format": "jsonv2",
@@ -6506,15 +6525,17 @@ def geocode_nearby_place_text(place_text):
         with _diag_invoke_v640('http:geocode_nearby_place_text:L6338', lambda: (urlopen(req, timeout=4.5))) as response:
             data = json.loads(response.read().decode("utf-8"))
     except Exception:
-        return None
+        raise LookupError("place unavailable")
     row = data[0] if isinstance(data, list) and data else None
     if not isinstance(row, dict):
-        return None
+        raise LookupError("place unavailable")
     try:
         latitude = float(row.get("lat"))
         longitude = float(row.get("lon"))
     except (TypeError, ValueError):
-        return None
+        raise LookupError("place unavailable")
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise LookupError("invalid location")
     label = str(row.get("display_name") or query).split(",")[0].strip() or query
     return {
         "source": "manual",
@@ -7690,8 +7711,8 @@ def _nearby_parse_place_time(value):
     try:
         dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=JST)
-        return dt.astimezone(JST)
+            dt = dt.replace(tzinfo=ZoneInfo(APP_TIMEZONE))
+        return dt.astimezone(ZoneInfo(APP_TIMEZONE))
     except Exception:
         return None
 
@@ -34944,7 +34965,7 @@ def page_events_v570():
                   format="YYYY/MM/DD", key="_events_date_v574")
     st.caption(_events_display_day_v574(_events_selected_date_v574()) +
                "から最大7日間の周辺イベントをまとめて検索します。")
-    component = _get_help_auto_location_component_v523()
+    component = _get_event_location_v654()
     location = st.session_state.get("_events_location_v570")
     # Never request GPS or start event searches when navigating back to this page.
     auto_start = False
@@ -34952,7 +34973,7 @@ def page_events_v570():
         serial = int(st.session_state.get("_events_location_serial_v570") or 0)
         response = component(
             data={"auto_start": False, "button_label": "現在地から検索する"},
-            key=f"events_location_v570_{serial}",
+            key=f"events_location_v654_{serial}",
             on_location_change=lambda: None, on_location_error_change=lambda: None,
         )
         result = getattr(response, "location", None)
@@ -34964,17 +34985,20 @@ def page_events_v570():
                     lat = float(result.get("latitude"))
                     lon = float(result.get("longitude"))
                     acc = float(result.get("accuracy_m") or 0)
-                    if math.isfinite(lat) and math.isfinite(lon) and 20 < lat < 46.5 and 122 < lon < 154.5:
+                    if 0 < acc <= 90 and math.isfinite(lat) and math.isfinite(lon) and 20 < lat < 46.5 and 122 < lon < 154.5:
                         label = reverse_geocode_rough(lat, lon) or "現在地"
                         st.session_state["_events_location_v570"] = {
                             "source": "gps", "latitude": lat, "longitude": lon,
                             "accuracy_m": acc, "place_label": label,
                         }
                         st.session_state.pop("_events_location_error_v570", None)
-                        _events_start_explicit_search_v579(st.session_state["_events_location_v570"])
-                        st.rerun(scope="app")
+                        if _events_start_explicit_search_v579(st.session_state["_events_location_v570"]):
+                            st.rerun(scope="app")
+                        st.session_state["_events_location_error_v570"] = "検索を開始できませんでした。日付を確認してください。"
+                    else:
+                        st.session_state["_events_location_error_v570"] = "日本国内の現在地を確認できません。駅名・地名を指定してください。"
                 except (ValueError, TypeError):
-                    pass
+                    st.session_state["_events_location_error_v570"] = "現在地を確認できません。駅名・地名を指定してください。"
         error = getattr(response, "location_error", None)
         if isinstance(error, dict):
             token = str(error.get("token") or "")
@@ -34991,12 +35015,13 @@ def page_events_v570():
             manual_search = st.form_submit_button("この場所で検索", use_container_width=True)
         if manual_search:
             with st.spinner("検索地点を確認しています…"):
-                place_location = geocode_nearby_place_text(place)
+                place_location = _search_place_v654(place)
             if place_location:
                 st.session_state["_events_location_v570"] = place_location
                 st.session_state.pop("_events_location_error_v570", None)
-                _events_start_explicit_search_v579(place_location)
-                st.rerun(scope="app")
+                if _events_start_explicit_search_v579(place_location):
+                    st.rerun(scope="app")
+                st.error("検索を開始できませんでした。日付と検索地点を確認してください。")
             else:
                 st.error("場所が見つかりません。駅名・区名などを入力してください。")
     location = st.session_state.get("_events_location_v570")
@@ -35492,6 +35517,98 @@ _NEARBY_BATCH_SEARCH_CSS_V320 = r"""
 }
 """
 
+_SEARCH_GPS_JS_V654 = r"""
+  let dispose = null;
+  const locate = () => {
+    if (dispose) return;
+    const filters = isEvent ? null : visibleFilterSnapshot();
+    if (!isEvent && !filters) {
+      status.textContent = '検索条件を選び直してください。';
+      return;
+    }
+    const token = Date.now() + '_' + Math.random().toString(36).slice(2);
+    const send = (name, value) => setTriggerValue(name, {token, filters, ...value});
+    if (data?.manual_label) {
+      send('search_location', {manual_label:data.manual_label});
+      return;
+    }
+    const limit = isEvent ? 90 : 45;
+    let geo, watch, deadline, settle, best, closed = false;
+    button.disabled = true;
+    status.textContent = '現在地を確認しています…';
+    const stop = () => {
+      closed = true;
+      clearTimeout(deadline);
+      clearTimeout(settle);
+      if (watch != null) { try { geo.clearWatch(watch); } catch (_) {} }
+      button.disabled = false;
+      dispose = null;
+    };
+    dispose = stop;
+    const finish = (code=0) => {
+      if (closed) return;
+      stop();
+      if (code !== 1 && best && best.accuracy_m <= limit) {
+        status.textContent = '現在地を取得しました。検索中…';
+        send(isEvent ? 'location' : 'search_location', best);
+      } else {
+        const reason = code === 1 ? '位置情報の利用が許可されていません。' :
+          best ? 'GPS精度が±' + Math.round(best.accuracy_m) + 'mのため検索できません。' :
+          '現在地を取得できませんでした。';
+        const message = reason + '駅名・地名からも検索できます。';
+        status.textContent = message;
+        send(isEvent ? 'location_error' : 'search_error', {code,message});
+      }
+    };
+    deadline = setTimeout(() => finish(3), 10500);
+    try {
+      geo = navigator.geolocation;
+      if (!geo) return finish(2);
+      watch = geo.watchPosition(({coords}) => {
+        if (closed || !coords) return;
+        const {latitude,longitude,accuracy} = coords;
+        if (![latitude,longitude,accuracy].every(Number.isFinite) || accuracy <= 0 ||
+            Math.abs(latitude)>90 || Math.abs(longitude)>180 || (best && accuracy >= best.accuracy_m)) return;
+        best = {latitude,longitude,accuracy_m:accuracy};
+        status.textContent = '現在地を確認中… ±' + Math.round(accuracy) + 'm';
+        if (accuracy <= 25) finish();
+        else if (accuracy <= limit && !settle) settle = setTimeout(() => finish(),1200);
+      }, error => finish(error?.code || 2), {enableHighAccuracy:true,timeout:10000,maximumAge:0});
+    } catch (_) { finish(2); }
+  };
+  button.disabled = false;
+  button.textContent = data?.manual_label ? data.manual_label + 'を中心に検索' : searchLabel;
+  button.addEventListener('click', locate);
+  return () => {
+    dispose?.();
+    button.removeEventListener('click', locate);
+    if (!isEvent) {
+      parentElement.removeEventListener(activityPressEvent,markUserActivity,true);
+      parentElement.removeEventListener('keydown',markUserActivity,true);
+      parentElement.removeEventListener('wheel',markUserActivity,true);
+    }
+  };
+}
+"""
+
+
+def _get_event_location_v654():
+    try:
+        js = r"""
+export default function(component) {
+  const {parentElement, data, setTriggerValue} = component;
+  const button = parentElement.querySelector('button');
+  const status = parentElement.querySelector('[aria-live]');
+  if (!button || !status) return;
+  const isEvent = true, searchLabel = data.button_label;
+""" + _SEARCH_GPS_JS_V654
+        return st.components.v2.component("burari_events_location_v654",
+            html=_HELP_AUTO_LOCATION_HTML_V523, css=_HELP_AUTO_LOCATION_CSS_V523,
+            js=_perf_instrument_js_v466(js))
+    except Exception:
+        return None
+
+
 _NEARBY_BATCH_SEARCH_JS_V320 = r"""
 
 export default function(component) {
@@ -35527,7 +35644,6 @@ export default function(component) {
   const googleEnabled = !!data?.google_enabled;
   const stateKey = String(data?.state_key || 'tokyo_burari_nearby_filters_v482');
   const serverToken = String(data?.completion_token || '');
-  const confirmedRequest = (data?.confirmed_request && typeof data.confirmed_request === 'object') ? data.confirmed_request : null;
   const validKind = ['snack','lunch','sightseeing','rain_sightseeing'].includes(String(initial.kind||'')) ? String(initial.kind) : 'snack';
 
   const defaults = {
@@ -35587,8 +35703,6 @@ export default function(component) {
   }
   let kind = restoreClientState && ['snack','lunch','sightseeing','rain_sightseeing'].includes(String(savedClientState?.kind || ''))
     ? String(savedClientState.kind) : validKind;
-  let cancelled = false, watchId = null, hardTimer = null, best = null, startedAt = 0;
-  let activeSearchFilters = null;
   const persistClientState = (dirty=true, extra={}) => {
     try {
       localStorage.setItem(stateKey, JSON.stringify({dirty:!!dirty, server_token:serverToken, kind, perKind, updated_at:Date.now(), ...extra}));
@@ -35675,8 +35789,6 @@ export default function(component) {
   }
   render();
 
-  const stop=()=>{if(watchId!==null&&navigator.geolocation){try{navigator.geolocation.clearWatch(watchId)}catch(_){}watchId=null}if(hardTimer){clearTimeout(hardTimer);hardTimer=null}};
-  const unlock=()=>{if(!cancelled){button.disabled=false;button.classList.remove('searching');button.textContent='🔎 この条件で検索'}};
   const activeValue=(root)=>String(root?.querySelector('.legacy-choice.active')?.dataset?.value||'');
   const visibleFilterSnapshot=()=>{
     // Read the controls that are actually painted on screen at the tap moment.
@@ -35701,36 +35813,8 @@ export default function(component) {
     }
     return {kind:visibleKind,subkind:visibleSub,radius_m:radius,budget_under_1000:budgetText==='under1000',budget_limit:null,open_now_only:googleEnabled&&openText==='open'};
   };
-  let activeSearchToken='';
-  const emitBest=()=>{if(cancelled||!best?.coords||!activeSearchToken||!activeSearchFilters)return;stop();const filters={...activeSearchFilters};persistClientState(true,{searching:false,last_submitted_filters:filters});const accuracy=Number(best.coords.accuracy||0);status.textContent=`現在地を取得しました（精度 ±${Math.round(accuracy)}m）。検索しています…`;setTriggerValue('search_location',{token:`${Date.now()}_${Math.random().toString(36).slice(2)}`,request_token:activeSearchToken,latitude:Number(best.coords.latitude),longitude:Number(best.coords.longitude),accuracy_m:accuracy,measured_at:new Date(best.timestamp||Date.now()).toISOString(),filters})};
-  const fail=(message,code=0)=>{stop();const filters=activeSearchFilters?{...activeSearchFilters}:null;persistClientState(true,{searching:false,last_submitted_filters:filters});status.textContent=String(message||'現在地を取得できませんでした。');setTriggerValue('search_error',{token:`${Date.now()}_${Math.random().toString(36).slice(2)}`,request_token:activeSearchToken,code:Number(code||0),message:String(message||''),filters});unlock()};
-  const beginGpsSearch=(requestToken,filters)=>{
-    if(!requestToken||!filters||typeof filters!=='object')return;
-    activeSearchToken=String(requestToken);activeSearchFilters={...filters};
-    persistClientState(true,{searching:true,pending_filters:activeSearchFilters,confirmed_request_token:activeSearchToken,search_started_at:Date.now()});
-    if(!navigator.geolocation){fail('この端末では位置情報を取得できません。');return}
-    stop();best=null;startedAt=Date.now();button.classList.add('searching');button.textContent='🔎 検索中…';button.disabled=true;status.textContent='条件を確定しました。検索地点を高精度GPSで確認しています…';
-    watchId=navigator.geolocation.watchPosition((position)=>{if(cancelled||!position?.coords)return;const accuracy=Number(position.coords.accuracy||Number.POSITIVE_INFINITY);const bestAccuracy=best?Number(best.coords?.accuracy||Number.POSITIVE_INFINITY):Number.POSITIVE_INFINITY;if(!best||accuracy<bestAccuracy)best=position;const currentBest=best?Number(best.coords?.accuracy||Number.POSITIVE_INFINITY):Number.POSITIVE_INFINITY;status.textContent=Number.isFinite(currentBest)?`確定した条件で現在地を確認しています… ±${Math.round(currentBest)}m`:'確定した条件で現在地を確認しています…';if(currentBest>0&&currentBest<=25){emitBest();return}if(currentBest>0&&currentBest<=45&&(Date.now()-startedAt)>=1200)emitBest()},(error)=>{const bestAccuracy=best?Number(best.coords?.accuracy||Number.POSITIVE_INFINITY):Number.POSITIVE_INFINITY;if(best&&bestAccuracy>0&&bestAccuracy<=45){emitBest();return}const code=Number(error?.code||0);const msg=code===1?'位置情報の利用が許可されていません。':code===3?'現在地の取得に時間がかかりました。':'現在地を取得できませんでした。';fail(msg,code)},{enableHighAccuracy:true,timeout:10000,maximumAge:0});
-    hardTimer=setTimeout(()=>{const bestAccuracy=best?Number(best.coords?.accuracy||Number.POSITIVE_INFINITY):Number.POSITIVE_INFINITY;if(best&&bestAccuracy>0&&bestAccuracy<=45)emitBest();else if(best&&Number.isFinite(bestAccuracy))fail(`GPS精度が ±${Math.round(bestAccuracy)}m のため検索を中止しました。`,3);else fail('現在地を高精度で取得できませんでした。',3)},10500);
-  };
-  const confirmVisibleSearch=()=>{
-    const filters=visibleFilterSnapshot();
-    if(!filters){status.textContent='表示中の検索条件を確認できませんでした。条件を選び直してもう一度押してください。';return}
-    const requestToken=`${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    activeSearchToken='';activeSearchFilters=null;
-    button.classList.add('searching');button.textContent='🔎 条件を確定中…';button.disabled=true;
-    status.textContent='いま画面に表示されている条件を確定しています…';
-    persistClientState(true,{searching:false,pending_filters:filters,confirming:true,confirm_request_token:requestToken});
-    setTriggerValue('confirm_filters',{token:requestToken,filters,visible_summary:String(summary?.textContent||'')});
-  };
-  unlock();
-  button.addEventListener('click',confirmVisibleSearch);
-  if(confirmedRequest&&confirmedRequest.token&&confirmedRequest.filters){
-    setTimeout(()=>{if(!cancelled)beginGpsSearch(String(confirmedRequest.token),confirmedRequest.filters)},0);
-  }
-  return()=>{cancelled=true;stop();button.removeEventListener('click',confirmVisibleSearch);try{parentElement?.removeEventListener(activityPressEvent,markUserActivity,{capture:true,passive:true})}catch(_){}try{parentElement?.removeEventListener('keydown',markUserActivity,true)}catch(_){}try{parentElement?.removeEventListener('wheel',markUserActivity,{capture:true,passive:true})}catch(_){}};
-}
-"""
+  const isEvent = false, searchLabel = '🔎 この条件で検索';
+""" + _SEARCH_GPS_JS_V654
 
 _nearby_batch_search_component_v320 = None
 _nearby_batch_search_component_initialized_v320 = False
@@ -35742,7 +35826,7 @@ def _get_nearby_batch_search_component_v320():
     _nearby_batch_search_component_initialized_v320 = True
     try:
         _nearby_batch_search_component_v320 = st.components.v2.component(
-            "tokyo_burari_nearby_batch_search_v484",
+            "tokyo_burari_nearby_batch_search_v654",
             html=_NEARBY_BATCH_SEARCH_HTML_V320,
             css=_NEARBY_BATCH_SEARCH_CSS_V320,
             js=_perf_instrument_js_v466(_NEARBY_BATCH_SEARCH_JS_V320),
@@ -35840,7 +35924,6 @@ export default function(component) {
   const initial=(data&&data.initial&&typeof data.initial==='object')?data.initial:{};
   const stateKey=String(data?.state_key||'tokyo_burari_toilet_filters_v482');
   const serverToken=String(data?.completion_token||'');
-  const confirmedRequest=(data?.confirmed_request&&typeof data.confirmed_request==='object')?data.confirmed_request:null;
   const state={
     distance:['1','3'].includes(String(initial.distance||''))?String(initial.distance):'3',
     fee:['free','all'].includes(String(initial.fee||''))?String(initial.fee):'free',
@@ -35858,35 +35941,22 @@ export default function(component) {
     if(['yes','all'].includes(String(saved.baby||'')))state.baby=String(saved.baby);
     if(['usable','all'].includes(String(saved.open||'')))state.open=String(saved.open);
   }
-  let cancelled=false,watchId=null,hardTimer=null,best=null,startedAt=0,activeSearchFilters=null;
   const persistClientState=(dirty=true,extra={})=>{try{localStorage.setItem(stateKey,JSON.stringify({dirty:!!dirty,server_token:serverToken,state,updated_at:Date.now(),...extra}))}catch(_){}};
   if(!restoreClientState)persistClientState(false);
-  let loaderDoc=parentElement?.ownerDocument||document;try{const parentDoc=window.parent&&window.parent.document?window.parent.document:null;if(parentDoc&&parentDoc.getElementById('burari-global-loader-v326'))loaderDoc=parentDoc}catch(_){}
-  let loaderFailSafeTimer=null;
-  const showTrainLoader=(message)=>{const overlay=loaderDoc.getElementById('burari-global-loader-v326');if(!overlay)return;const msg=loaderDoc.getElementById('burari-global-loader-message-v326');if(msg)msg.textContent=String(message||'読み込み中…');overlay.classList.add('burari-active');if(loaderFailSafeTimer)clearTimeout(loaderFailSafeTimer);loaderFailSafeTimer=setTimeout(()=>{overlay.classList.remove('burari-active')},13000)};
-  const hideTrainLoader=()=>{if(loaderFailSafeTimer){clearTimeout(loaderFailSafeTimer);loaderFailSafeTimer=null}const overlay=loaderDoc.getElementById('burari-global-loader-v326');if(overlay)overlay.classList.remove('burari-active')};
   const makeChoice=(label,value,selected,onClick)=>{const b=document.createElement('button');b.type='button';b.className='legacy-choice'+(String(value)===String(selected)?' active':'');b.textContent=String(label);b.dataset.value=String(value);b.addEventListener('click',()=>onClick(String(value)));return b};
   const fill=(root,rows,selected,key)=>{root.innerHTML='';rows.forEach(([label,value])=>root.appendChild(makeChoice(label,value,selected,(v)=>{state[key]=v;persistClientState(true);render()})))};
   const gather=()=>({distance:state.distance,fee:state.fee,wheelchair:state.wheelchair,baby:state.baby,open:state.open});
   const updateSummary=()=>{const f=gather();summary.textContent=`徒歩${f.distance}分くらい　／　${f.fee==='free'?'無料優先':'料金問わない'}　／　${f.wheelchair==='yes'?'車いす対応':'車いす問わない'}　／　${f.baby==='yes'?'交換台あり':'交換台問わない'}　／　${f.open==='usable'?'今使える優先':'利用時間問わない'}`};
   const render=()=>{fill(distanceArea,[['🚶 1分','1'],['🚶 3分','3']],state.distance,'distance');fill(feeArea,[['🆓 無料優先','free'],['料金問わない','all']],state.fee,'fee');fill(wheelArea,[['♿ 対応だけ','yes'],['問わない','all']],state.wheelchair,'wheelchair');fill(babyArea,[['👶 交換台あり','yes'],['問わない','all']],state.baby,'baby');fill(openArea,[['🟢 今使える優先','usable'],['時間問わない','all']],state.open,'open');updateSummary()};
   render();
-  const stop=()=>{if(watchId!==null&&navigator.geolocation){try{navigator.geolocation.clearWatch(watchId)}catch(_){}watchId=null}if(hardTimer){clearTimeout(hardTimer);hardTimer=null}};
-  const unlock=()=>{if(!cancelled){button.disabled=false;button.classList.remove('searching');button.textContent='🚻 この条件でトイレを探す'}};
   const activeValue=(root)=>String(root?.querySelector('.legacy-choice.active')?.dataset?.value||'');
   const visibleFilterSnapshot=()=>{
     const distance=activeValue(distanceArea),fee=activeValue(feeArea),wheelchair=activeValue(wheelArea),baby=activeValue(babyArea),open=activeValue(openArea);
     if(!['1','3'].includes(distance)||!['free','all'].includes(fee)||!['yes','all'].includes(wheelchair)||!['yes','all'].includes(baby)||!['usable','all'].includes(open))return null;
     return {distance,fee,wheelchair,baby,open};
   };
-  let activeSearchToken='';
-  const emitBest=()=>{if(cancelled||!best?.coords||!activeSearchToken||!activeSearchFilters)return;stop();const filters={...activeSearchFilters};persistClientState(true,{searching:false,last_submitted_filters:filters});const accuracy=Number(best.coords.accuracy||0);status.textContent=`現在地を取得しました（精度 ±${Math.round(accuracy)}m）。トイレを検索しています…`;hideTrainLoader();setTriggerValue('search_location',{token:`${Date.now()}_${Math.random().toString(36).slice(2)}`,request_token:activeSearchToken,latitude:Number(best.coords.latitude),longitude:Number(best.coords.longitude),accuracy_m:accuracy,measured_at:new Date(best.timestamp||Date.now()).toISOString(),filters})};
-  const fail=(message,code=0)=>{stop();const filters=activeSearchFilters?{...activeSearchFilters}:null;persistClientState(true,{searching:false,last_submitted_filters:filters});status.textContent=String(message||'現在地を取得できませんでした。');hideTrainLoader();setTriggerValue('search_error',{token:`${Date.now()}_${Math.random().toString(36).slice(2)}`,request_token:activeSearchToken,code:Number(code||0),message:String(message||''),filters});unlock()};
-  const beginGpsSearch=(requestToken,filters)=>{if(!requestToken||!filters||typeof filters!=='object')return;activeSearchToken=String(requestToken);activeSearchFilters={...filters};persistClientState(true,{searching:true,pending_filters:activeSearchFilters,confirmed_request_token:activeSearchToken,search_started_at:Date.now()});if(!navigator.geolocation){fail('この端末では位置情報を取得できません。');return}stop();best=null;startedAt=Date.now();button.classList.add('searching');button.textContent='🚻 検索中…';button.disabled=true;status.textContent='条件を確定しました。現在地を高精度GPSで確認しています…';showTrainLoader(status.textContent);watchId=navigator.geolocation.watchPosition((position)=>{if(cancelled||!position?.coords)return;const accuracy=Number(position.coords.accuracy||Number.POSITIVE_INFINITY);const bestAccuracy=best?Number(best.coords?.accuracy||Number.POSITIVE_INFINITY):Number.POSITIVE_INFINITY;if(!best||accuracy<bestAccuracy)best=position;const currentBest=best?Number(best.coords?.accuracy||Number.POSITIVE_INFINITY):Number.POSITIVE_INFINITY;status.textContent=Number.isFinite(currentBest)?`確定した条件で現在地を確認しています… ±${Math.round(currentBest)}m`:'確定した条件で現在地を確認しています…';showTrainLoader(status.textContent);if(currentBest>0&&currentBest<=25){emitBest();return}if(currentBest>0&&currentBest<=45&&(Date.now()-startedAt)>=1200)emitBest()},(error)=>{const bestAccuracy=best?Number(best.coords?.accuracy||Number.POSITIVE_INFINITY):Number.POSITIVE_INFINITY;if(best&&bestAccuracy>0&&bestAccuracy<=45){emitBest();return}const code=Number(error?.code||0);const msg=code===1?'位置情報の利用が許可されていません。':code===3?'現在地の取得に時間がかかりました。':'現在地を取得できませんでした。';fail(msg,code)},{enableHighAccuracy:true,timeout:10000,maximumAge:0});hardTimer=setTimeout(()=>{const bestAccuracy=best?Number(best.coords?.accuracy||Number.POSITIVE_INFINITY):Number.POSITIVE_INFINITY;if(best&&bestAccuracy>0&&bestAccuracy<=45)emitBest();else if(best&&Number.isFinite(bestAccuracy))fail(`GPS精度が ±${Math.round(bestAccuracy)}m のため検索を中止しました。`,3);else fail('現在地を高精度で取得できませんでした。',3)},10500)};
-  const confirmVisibleSearch=()=>{const filters=visibleFilterSnapshot();if(!filters){status.textContent='表示中の検索条件を確認できませんでした。条件を選び直してもう一度押してください。';return}const requestToken=`${Date.now()}_${Math.random().toString(36).slice(2)}`;activeSearchToken='';activeSearchFilters=null;button.classList.add('searching');button.textContent='🚻 条件を確定中…';button.disabled=true;status.textContent='いま画面に表示されている条件を確定しています…';persistClientState(true,{searching:false,pending_filters:filters,confirming:true,confirm_request_token:requestToken});setTriggerValue('confirm_filters',{token:requestToken,filters,visible_summary:String(summary?.textContent||'')})};
-  unlock();button.addEventListener('click',confirmVisibleSearch);if(confirmedRequest&&confirmedRequest.token&&confirmedRequest.filters){setTimeout(()=>{if(!cancelled)beginGpsSearch(String(confirmedRequest.token),confirmedRequest.filters)},0)}return()=>{cancelled=true;stop();hideTrainLoader();button.removeEventListener('click',confirmVisibleSearch);try{parentElement?.removeEventListener(activityPressEvent,markUserActivity,{capture:true,passive:true})}catch(_){}try{parentElement?.removeEventListener('keydown',markUserActivity,true)}catch(_){}try{parentElement?.removeEventListener('wheel',markUserActivity,{capture:true,passive:true})}catch(_){}};
-}
-"""
+  const isEvent = false, searchLabel = '🚻 この条件でトイレを探す';
+""" + _SEARCH_GPS_JS_V654
 
 _toilet_batch_search_component_v320 = None
 _toilet_batch_search_component_initialized_v320 = False
@@ -35898,7 +35968,7 @@ def _get_toilet_batch_search_component_v320():
     _toilet_batch_search_component_initialized_v320 = True
     try:
         _toilet_batch_search_component_v320 = st.components.v2.component(
-            "tokyo_burari_toilet_batch_search_v482",
+            "tokyo_burari_toilet_batch_search_v654",
             html=_TOILET_BATCH_SEARCH_HTML_V320,
             css=_TOILET_BATCH_SEARCH_CSS_V320,
             js=_perf_instrument_js_v466(_TOILET_BATCH_SEARCH_JS_V320),
@@ -38703,7 +38773,7 @@ def page_help_places_v523():
 def page_toilets():
     page_top(
         "🚻 近くのトイレ",
-        "検索ボタンを押した瞬間の現在地を高精度で取り直し、徒歩1分・3分のトイレを地図上にピン表示します。行きたいピンをタップすると、Googleマップの徒歩経路案内を開けます。",
+        "現在地または指定地点から、徒歩1分・3分のトイレを地図上にピン表示します。行きたいピンをタップすると、Googleマップの徒歩経路案内を開けます。",
     )
     st.markdown(
         """
@@ -38789,27 +38859,27 @@ def page_toilets():
         st.markdown(
             '<div class="toilet-location-card">'
             f'<div class="toilet-location-main">📍 {html.escape(place_label)}</div>'
-            f'<div class="toilet-location-sub">{html.escape(" ／ ".join(x for x in (accuracy_text, "検索ボタンを押したときだけ現在地を高精度で取り直します。") if x))}</div>'
+            f'<div class=toilet-location-sub>{html.escape(accuracy_text)}</div>'
             '</div>',
             unsafe_allow_html=True,
         )
     else:
         st.markdown(
             '<div class="toilet-location-card"><div class="toilet-location-main">📍 現在地は検索ボタンを押したときに取得します</div>'
-            '<div class="toilet-location-sub">条件変更中は通信せず、検索時だけ高精度GPSと周辺検索を実行します。</div></div>',
+            '<div style="font-size:.75rem">駅名・地名を指定して検索することもできます。</div></div>',
             unsafe_allow_html=True,
         )
 
-    with st.expander("現在地が取れないときは地名から探す"):
+    with st.expander("駅名・地名から検索"):
         with st.form("toilet_manual_place_form_v320", clear_on_submit=False):
             manual_place = st.text_input("駅名・地名", placeholder="例：上野駅、浅草、品川駅", key="toilet_manual_place_text_v320")
-            manual_submit = st.form_submit_button("この地名を予備の検索地点にする", use_container_width=True)
+            manual_submit = st.form_submit_button("検索地点に設定", use_container_width=True)
         if manual_submit:
             with st.spinner("場所を確認しています…"):
-                resolved = geocode_nearby_place_text(manual_place)
+                resolved = _search_place_v654(manual_place)
             if resolved:
                 st.session_state["_nearby_location"] = resolved
-                st.success("予備の検索地点を保存しました。通常は検索ボタンで取得する現在地を優先します。")
+                st.session_state.pop(f"_toilet_search_result_v320_{current_family_key()}_{current_member_key()}", None)
                 st.rerun()
             else:
                 st.error("地名を確認できませんでした。駅名や区名を少し具体的に入力してください。")
@@ -38889,23 +38959,27 @@ def page_toilets():
     current_signature = _toilet_signature_v320(latitude, longitude, current_cfg)
 
     search_component_result = None
-    pending_toilet_key_v482 = f"_toilet_confirmed_search_v482_{prefix}"
-    pending_toilet_v482 = st.session_state.get(pending_toilet_key_v482)
-    if not isinstance(pending_toilet_v482, dict):
-        pending_toilet_v482 = None
+    manual_label = ""
+    if isinstance(location, dict) and location.get("source") == "manual":
+        manual_label = str(location.get("place_label") or "指定地点")
+        if st.button("現在地に戻す", key=f"toilet_gps_v654_{prefix}"):
+            st.session_state.pop("_nearby_location", None)
+            st.session_state.pop(result_key, None)
+            st.rerun()
+    basic_search = False
     search_component = _get_toilet_batch_search_component_v320()
     if search_component is not None:
         previous_result = st.session_state.get(result_key)
         completion_token = str(previous_result.get("searched_at") or "") if isinstance(previous_result, dict) else ""
         search_component_result = search_component(
-            data={"initial": {"distance": distance_mode, "fee": fee_mode, "wheelchair": wheelchair_mode, "baby": baby_mode, "open": open_mode}, "completion_token": completion_token, "state_key": f"tokyo_burari_toilet_filters_v482_{hashlib.sha1(prefix.encode('utf-8')).hexdigest()[:16]}", "confirmed_request": pending_toilet_v482},
-            key=f"toilet_batch_search_v482_{prefix}",
-            on_confirm_filters_change=lambda: None,
+            data={"initial": {"distance": distance_mode, "fee": fee_mode, "wheelchair": wheelchair_mode, "baby": baby_mode, "open": open_mode}, "completion_token": completion_token, "state_key": f"tokyo_burari_toilet_filters_v482_{hashlib.sha1(prefix.encode('utf-8')).hexdigest()[:16]}", "manual_label": manual_label},
+            key=f"toilet_batch_search_v654_{prefix}",
             on_search_location_change=lambda: None,
             on_search_error_change=lambda: None,
         )
     else:
-        st.info("この環境では検索ボタンを表示できません。地名指定を利用してください。")
+        st.info("駅名・地名を設定すると、前回の条件（初回は標準条件）で検索できます。")
+        basic_search = bool(manual_label and st.button(f"{manual_label}周辺を検索", key=f"toilet_basic_{prefix}"))
 
     def _run_toilet_search(search_latitude, search_longitude, search_accuracy=None, search_source="gps", search_config=None):
         search_latitude = float(search_latitude)
@@ -38937,9 +39011,13 @@ def page_toilets():
         # Run only the reverse-geocode call in parallel, so it no longer adds up to
         # 3.5 seconds before the real search begins. GPS coordinates are unchanged.
         label_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="burari-toilet-label")
-        label_future = _diag_submit_v640(label_pool, reverse_geocode_rough, search_latitude, search_longitude)
+        if search_source == "manual":
+            label_future = Future()
+            label_future.set_result(manual_label)
+        else:
+            label_future = _diag_submit_v640(label_pool, reverse_geocode_rough, search_latitude, search_longitude)
         fresh_signature = _toilet_signature_v320(search_latitude, search_longitude, cfg)
-        with st.spinner("現在地の近くにあるトイレを高速検索しています…"):
+        with st.spinner("周辺を検索しています…"):
             live_result = search_nearby_toilets(
                 search_latitude,
                 search_longitude,
@@ -38973,87 +39051,40 @@ def page_toilets():
         if isinstance(search_accuracy, (int, float)) and search_accuracy > 0:
             st.session_state["_toilet_search_notice"] = f"検索時の現在地を取得しました（GPS精度 ±{int(round(search_accuracy))}m）。"
         elif source_name == "manual":
-            st.session_state["_toilet_search_notice"] = "現在地を取得できなかったため、指定した地名を中心に検索しました。"
+            st.session_state["_toilet_search_notice"] = "指定した地名を中心に検索しました。"
         return True
 
-    fresh_confirm_payload = getattr(search_component_result, "confirm_filters", None) if search_component_result is not None else None
-    if isinstance(fresh_confirm_payload, dict):
-        confirm_token = str(fresh_confirm_payload.get("token") or "")
-        confirm_seen_key = f"_toilet_confirm_seen_v482_{prefix}"
-        if confirm_token and confirm_token != str(st.session_state.get(confirm_seen_key) or ""):
-            st.session_state[confirm_seen_key] = confirm_token
-            try:
-                confirmed_cfg = _commit_toilet_filters_v320(fresh_confirm_payload.get("filters"))
-            except ValueError:
-                st.session_state.pop(pending_toilet_key_v482, None)
-                st.session_state["_toilet_search_warning"] = "画面に表示されているトイレ検索条件を確定できませんでした。条件を選び直して、もう一度検索してください。"
+    payload = getattr(search_component_result, "search_location", None)
+    error = getattr(search_component_result, "search_error", None)
+    if basic_search:
+        payload = {"token": uuid.uuid4().hex, "manual_label": manual_label}
+    event = payload if isinstance(payload, dict) else error
+    if isinstance(event, dict):
+        token = str(event.get("token") or "")
+        seen_key = f"_toilet_handled_v654_{prefix}"
+        if token and token != st.session_state.get(seen_key):
+            st.session_state[seen_key] = token
+            st.session_state.pop(result_key, None)
+            if event is error:
+                st.session_state["_toilet_search_warning"] = str(error.get("message") or "位置情報を確認できません。")
             else:
-                st.session_state[pending_toilet_key_v482] = {"token": confirm_token, "filters": confirmed_cfg, "visible_summary": str(fresh_confirm_payload.get("visible_summary") or ""), "confirmed_at": now_jst().isoformat()}
+                try:
+                    if manual_label:
+                        if payload.get("manual_label") != manual_label:
+                            raise ValueError("location changed")
+                        lat, lon, acc = float(location["latitude"]), float(location["longitude"]), None
+                    else:
+                        lat, lon, acc = (float(payload[k]) for k in ("latitude", "longitude", "accuracy_m"))
+                        if not 0 < acc <= 45:
+                            raise ValueError("accuracy")
+                    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                        raise ValueError("coordinates")
+                    cfg = current_cfg if basic_search else _commit_toilet_filters_v320(payload.get("filters"))
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    st.session_state["_toilet_search_warning"] = "検索地点と条件を確認して、もう一度検索してください。"
+                else:
+                    _run_toilet_search(lat, lon, acc, "manual" if manual_label else "gps", search_config=cfg)
             st.rerun()
-
-    fresh_search_payload = getattr(search_component_result, "search_location", None) if search_component_result is not None else None
-    if isinstance(fresh_search_payload, dict):
-        search_token = str(fresh_search_payload.get("token") or "")
-        if search_token and search_token != str(st.session_state.get("_toilet_search_location_token_v231") or ""):
-            st.session_state["_toilet_search_location_token_v231"] = search_token
-            try:
-                fresh_lat = float(fresh_search_payload.get("latitude"))
-                fresh_lon = float(fresh_search_payload.get("longitude"))
-                fresh_accuracy = float(fresh_search_payload.get("accuracy_m") or 0) or None
-            except (TypeError, ValueError):
-                st.session_state["_toilet_search_warning"] = "検索時の現在地を確認できませんでした。もう一度お試しください。"
-            else:
-                pending_request = st.session_state.get(pending_toilet_key_v482)
-                request_token = str(fresh_search_payload.get("request_token") or "")
-                if not isinstance(pending_request, dict) or not request_token or request_token != str(pending_request.get("token") or ""):
-                    st.session_state.pop(pending_toilet_key_v482, None)
-                    st.session_state["_toilet_search_warning"] = "確定したトイレ検索条件を確認できなかったため、検索を中止しました。表示中の条件で、もう一度検索してください。"
-                else:
-                    request_cfg = dict(pending_request.get("filters") or {})
-                    st.session_state.pop(pending_toilet_key_v482, None)
-                    _run_toilet_search(fresh_lat, fresh_lon, fresh_accuracy, "gps", search_config=request_cfg)
-                    st.rerun()
-
-    fresh_search_error = getattr(search_component_result, "search_error", None) if search_component_result is not None else None
-    if isinstance(fresh_search_error, dict):
-        error_token = str(fresh_search_error.get("token") or "")
-        if error_token and error_token != str(st.session_state.get("_toilet_search_error_token_v231") or ""):
-            st.session_state["_toilet_search_error_token_v231"] = error_token
-            manual_fallback = st.session_state.get("_nearby_location")
-            if (
-                isinstance(manual_fallback, dict)
-                and str(manual_fallback.get("source") or "") == "manual"
-                and manual_fallback.get("latitude") is not None
-                and manual_fallback.get("longitude") is not None
-            ):
-                pending_request = st.session_state.get(pending_toilet_key_v482)
-                request_token = str(fresh_search_error.get("request_token") or "")
-                if not isinstance(pending_request, dict) or not request_token or request_token != str(pending_request.get("token") or ""):
-                    st.session_state.pop(pending_toilet_key_v482, None)
-                    st.session_state["_toilet_search_warning"] = "確定したトイレ検索条件を確認できなかったため、検索を中止しました。表示中の条件で、もう一度検索してください。"
-                    st.rerun()
-                else:
-                    request_cfg = dict(pending_request.get("filters") or {})
-                    st.session_state.pop(pending_toilet_key_v482, None)
-                    try:
-                        _run_toilet_search(
-                            manual_fallback.get("latitude"),
-                            manual_fallback.get("longitude"),
-                            None,
-                            "manual",
-                            search_config=request_cfg,
-                        )
-                        st.rerun()
-                    except Exception:
-                        st.session_state["_toilet_search_warning"] = str(
-                            fresh_search_error.get("message") or "現在地を取得できませんでした。もう一度お試しください。"
-                        )
-            else:
-                st.session_state.pop(pending_toilet_key_v482, None)
-                st.session_state["_toilet_search_warning"] = str(
-                    fresh_search_error.get("message") or "現在地を取得できませんでした。もう一度お試しください。"
-                )
-                st.rerun()
 
     search_notice = st.session_state.pop("_toilet_search_notice", None)
     if search_notice:
@@ -39089,7 +39120,7 @@ def page_toilets():
         message = (
             "条件を変更しました。もう一度検索してください。"
             if previous_exists else
-            "条件を選んで検索ボタンを押してください。押した瞬間の現在地を高精度で取得して周辺を探します。"
+            "条件を選んで検索ボタンを押してください。"
         )
         st.markdown(f'<div class="toilet-search-ready">{html.escape(message)}</div>', unsafe_allow_html=True)
         return
@@ -39352,7 +39383,7 @@ def page_discovery_results():
 def page_nearby():
     page_top(
         "📍 近くに寄る",
-        "おやつ・ランチ・観光・観光（雨）から条件を選ぶと、その瞬間の現在地を高精度で取り直して周辺を調べます。観光（雨）は屋内・屋根ありの候補に絞ります。",
+        "おやつ・ランチ・観光・観光（雨）の条件を選び、現在地または指定地点の周辺を調べます。観光（雨）は屋内・屋根ありの候補に絞ります。",
     )
     st.button("🍞 パン屋マップ", key="nearby_salt_bread_v609", use_container_width=True,
               on_click=_go_page_callback, args=("salt_bread", "push"))
@@ -39542,25 +39573,26 @@ def page_nearby():
             '<div class="nearby-location-card">'
             f'<div class="nearby-location-main">📍 {html.escape(place_label)}</div>'
             + (f'<div class="nearby-location-sub">{html.escape(accuracy_text)}</div>' if accuracy_text else "")
-            + '<div class="nearby-location-sub">条件変更中は通信せず、検索ボタンを押したときだけ現在地を取り直します。</div></div>',
+            + '<div style="font-size:.75rem">検索地点は下で変更できます。</div></div>',
             unsafe_allow_html=True,
         )
     else:
         st.markdown(
             '<div class="nearby-location-card"><div class="nearby-location-main">📍 検索時に現在地を取得</div>'
-            '<div class="nearby-location-sub">条件変更中は通信せず、検索時だけ高精度GPSと周辺検索を実行します。</div></div>',
+            '<div style="font-size:.75rem">駅名・地名を指定して検索することもできます。</div></div>',
             unsafe_allow_html=True,
         )
 
-    with st.expander("現在地が取れないときは地名から指定"):
+    with st.expander("駅名・地名から検索"):
         with st.form("nearby_manual_place_form_v320", clear_on_submit=False):
             manual_place = st.text_input("駅名・地名", placeholder="例：上野駅、浅草、品川駅", key="nearby_manual_place_text_v320")
-            manual_submit = st.form_submit_button("この地名を検索の中心にする", use_container_width=True)
+            manual_submit = st.form_submit_button("検索地点に設定", use_container_width=True)
         if manual_submit:
             with st.spinner("場所を確認しています…"):
-                resolved = geocode_nearby_place_text(manual_place)
+                resolved = _search_place_v654(manual_place)
             if resolved:
                 st.session_state["_nearby_location"] = resolved
+                st.session_state.pop(f"_nearby_search_result_v320_{current_family_key()}_{current_member_key()}", None)
                 st.rerun()
             else:
                 st.error("地名を確認できませんでした。駅名や区名を少し具体的に入力してください。")
@@ -39617,8 +39649,9 @@ def page_nearby():
     active_open_key = lunch_open_key if kind == "lunch" else open_key
     open_now_only = bool(GOOGLE_PLACES_API_KEY and str(st.session_state.get(active_open_key) or "all") == "open")
 
-    def _nearby_signature_v320(cfg):
+    def _nearby_signature_v320(cfg, lat, lon):
         return json.dumps({
+            "lat": lat, "lon": lon,
             "kind": cfg["kind"], "subkind": cfg["subkind"], "radius_m": int(cfg["radius_m"]),
             "budget_under_1000": bool(cfg["budget_under_1000"]),
             "budget_limit": int(cfg["budget_limit"]) if cfg.get("budget_limit") is not None else None,
@@ -39694,26 +39727,30 @@ def page_nearby():
     current_cfg = {"kind": kind, "subkind": subkind, "radius_m": radius_m,
                    "budget_under_1000": budget_under_1000, "budget_limit": budget_limit,
                    "open_now_only": open_now_only}
-    search_signature = _nearby_signature_v320(current_cfg)
+    search_signature = _nearby_signature_v320(current_cfg, latitude, longitude)
 
     search_component_result = None
-    pending_search_key_v482 = f"_nearby_confirmed_search_v482_{prefix}"
-    pending_confirmed_v482 = st.session_state.get(pending_search_key_v482)
-    if not isinstance(pending_confirmed_v482, dict):
-        pending_confirmed_v482 = None
+    manual_label = ""
+    if isinstance(location, dict) and location.get("source") == "manual":
+        manual_label = str(location.get("place_label") or "指定地点")
+        if st.button("現在地に戻す", key=f"nearby_gps_v654_{prefix}"):
+            st.session_state.pop("_nearby_location", None)
+            st.session_state.pop(result_key, None)
+            st.rerun()
+    basic_search = False
     search_component = _get_nearby_batch_search_component_v320()
     if search_component is not None:
         previous_result = st.session_state.get(result_key)
         completion_token = str(previous_result.get("searched_at") or "") if isinstance(previous_result, dict) else ""
         search_component_result = search_component(
-            data={"initial": current_cfg, "lunch_genres": list(NEARBY_LUNCH_GENRES), "google_enabled": bool(GOOGLE_PLACES_API_KEY), "completion_token": completion_token, "state_key": f"tokyo_burari_nearby_filters_v482_{hashlib.sha1(prefix.encode('utf-8')).hexdigest()[:16]}", "confirmed_request": pending_confirmed_v482},
-            key=f"nearby_batch_search_v484_{prefix}",
-            on_confirm_filters_change=lambda: None,
+            data={"initial": current_cfg, "lunch_genres": list(NEARBY_LUNCH_GENRES), "google_enabled": bool(GOOGLE_PLACES_API_KEY), "completion_token": completion_token, "state_key": f"tokyo_burari_nearby_filters_v482_{hashlib.sha1(prefix.encode('utf-8')).hexdigest()[:16]}", "manual_label": manual_label},
+            key=f"nearby_batch_search_v654_{prefix}",
             on_search_location_change=lambda: None,
             on_search_error_change=lambda: None,
         )
     else:
-        st.info("この環境では検索ボタンを表示できません。上の地名指定を利用してください。")
+        st.info("駅名・地名を設定すると、前回の条件（初回は標準条件）で検索できます。")
+        basic_search = bool(manual_label and st.button(f"{manual_label}周辺を検索", key=f"nearby_basic_{prefix}"))
 
     detail_key = f"_nearby_open_detail_{current_family_key()}_{current_member_key()}"
 
@@ -39750,11 +39787,15 @@ def page_nearby():
         # v319: reverse geocoding runs beside the provider lookup instead of before it.
         # The fresh high-accuracy GPS coordinate is still the sole basis of the search.
         label_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="burari-nearby-label")
-        label_future = _diag_submit_v640(label_pool, reverse_geocode_rough, search_latitude, search_longitude)
+        if search_source == "manual":
+            label_future = Future()
+            label_future.set_result(manual_label)
+        else:
+            label_future = _diag_submit_v640(label_pool, reverse_geocode_rough, search_latitude, search_longitude)
         # Store exactly the filter signature active when Search was pressed.
         # The newly measured GPS coordinates are stored separately in _nearby_location.
-        fresh_signature = _nearby_signature_v320(cfg)
-        with st.spinner("高精度GPSを基準に周辺候補を高速検索しています…"):
+        fresh_signature = _nearby_signature_v320(cfg, search_latitude, search_longitude)
+        with st.spinner("周辺を検索しています…"):
             live_result = search_nearby_quick_stops_google(
                 search_latitude, search_longitude, kind, subkind, radius_m,
                 open_now_only=open_now_only,
@@ -39798,84 +39839,40 @@ def page_nearby():
         if isinstance(search_accuracy, (int, float)) and search_accuracy > 0:
             st.session_state["_nearby_search_notice"] = f"検索時の現在地を取得しました（GPS精度 ±{int(round(search_accuracy))}m）。"
         elif str(search_source or "") == "manual":
-            st.session_state["_nearby_search_notice"] = "現在地を取得できなかったため、指定した地名を中心に検索しました。"
+            st.session_state["_nearby_search_notice"] = "指定した地名を中心に検索しました。"
         return True
 
-    fresh_confirm_payload = getattr(search_component_result, "confirm_filters", None) if search_component_result is not None else None
-    if isinstance(fresh_confirm_payload, dict):
-        confirm_token = str(fresh_confirm_payload.get("token") or "")
-        confirm_seen_key = f"_nearby_confirm_seen_v482_{prefix}"
-        if confirm_token and confirm_token != str(st.session_state.get(confirm_seen_key) or ""):
-            st.session_state[confirm_seen_key] = confirm_token
-            try:
-                confirmed_cfg = _commit_nearby_filters_v320(fresh_confirm_payload.get("filters"))
-            except ValueError:
-                st.session_state.pop(pending_search_key_v482, None)
-                st.session_state["_nearby_search_warning"] = "画面に表示されている検索条件を確定できませんでした。条件を選び直して、もう一度検索してください。"
+    payload = getattr(search_component_result, "search_location", None)
+    error = getattr(search_component_result, "search_error", None)
+    if basic_search:
+        payload = {"token": uuid.uuid4().hex, "manual_label": manual_label}
+    event = payload if isinstance(payload, dict) else error
+    if isinstance(event, dict):
+        token = str(event.get("token") or "")
+        seen_key = f"_nearby_handled_v654_{prefix}"
+        if token and token != st.session_state.get(seen_key):
+            st.session_state[seen_key] = token
+            st.session_state.pop(result_key, None)
+            if event is error:
+                st.session_state["_nearby_search_warning"] = str(error.get("message") or "位置情報を確認できません。")
             else:
-                st.session_state[pending_search_key_v482] = {"token": confirm_token, "filters": confirmed_cfg, "visible_summary": str(fresh_confirm_payload.get("visible_summary") or ""), "confirmed_at": now_jst().isoformat()}
+                try:
+                    if manual_label:
+                        if payload.get("manual_label") != manual_label:
+                            raise ValueError("location changed")
+                        lat, lon, acc = float(location["latitude"]), float(location["longitude"]), None
+                    else:
+                        lat, lon, acc = (float(payload[k]) for k in ("latitude", "longitude", "accuracy_m"))
+                        if not 0 < acc <= 45:
+                            raise ValueError("accuracy")
+                    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                        raise ValueError("coordinates")
+                    cfg = current_cfg if basic_search else _commit_nearby_filters_v320(payload.get("filters"))
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    st.session_state["_nearby_search_warning"] = "検索地点と条件を確認して、もう一度検索してください。"
+                else:
+                    _run_nearby_search(lat, lon, acc, "manual" if manual_label else "gps", search_config=cfg)
             st.rerun()
-
-    fresh_search_payload = getattr(search_component_result, "search_location", None) if search_component_result is not None else None
-    if isinstance(fresh_search_payload, dict):
-        search_token = str(fresh_search_payload.get("token") or "")
-        if search_token and search_token != str(st.session_state.get("_nearby_search_location_token") or ""):
-            st.session_state["_nearby_search_location_token"] = search_token
-            try:
-                fresh_lat = float(fresh_search_payload.get("latitude"))
-                fresh_lon = float(fresh_search_payload.get("longitude"))
-                fresh_accuracy = float(fresh_search_payload.get("accuracy_m") or 0) or None
-            except (TypeError, ValueError):
-                st.session_state["_nearby_search_warning"] = "検索時の現在地を確認できませんでした。もう一度お試しください。"
-            else:
-                pending_request = st.session_state.get(pending_search_key_v482)
-                request_token = str(fresh_search_payload.get("request_token") or "")
-                if not isinstance(pending_request, dict) or not request_token or request_token != str(pending_request.get("token") or ""):
-                    st.session_state.pop(pending_search_key_v482, None)
-                    st.session_state["_nearby_search_warning"] = "確定した検索条件を確認できなかったため、検索を中止しました。表示中の条件で、もう一度検索してください。"
-                else:
-                    request_cfg = dict(pending_request.get("filters") or {})
-                    st.session_state.pop(pending_search_key_v482, None)
-                    _run_nearby_search(fresh_lat, fresh_lon, fresh_accuracy, "gps", search_config=request_cfg)
-                    st.rerun()
-
-    fresh_search_error = getattr(search_component_result, "search_error", None) if search_component_result is not None else None
-    if isinstance(fresh_search_error, dict):
-        error_token = str(fresh_search_error.get("token") or "")
-        if error_token and error_token != str(st.session_state.get("_nearby_search_error_token") or ""):
-            st.session_state["_nearby_search_error_token"] = error_token
-            manual_fallback = st.session_state.get("_nearby_location")
-            if (
-                isinstance(manual_fallback, dict)
-                and str(manual_fallback.get("source") or "") == "manual"
-                and manual_fallback.get("latitude") is not None
-                and manual_fallback.get("longitude") is not None
-            ):
-                pending_request = st.session_state.get(pending_search_key_v482)
-                request_token = str(fresh_search_error.get("request_token") or "")
-                if not isinstance(pending_request, dict) or not request_token or request_token != str(pending_request.get("token") or ""):
-                    st.session_state.pop(pending_search_key_v482, None)
-                    st.session_state["_nearby_search_warning"] = "確定した検索条件を確認できなかったため、検索を中止しました。表示中の条件で、もう一度検索してください。"
-                    st.rerun()
-                else:
-                    request_cfg = dict(pending_request.get("filters") or {})
-                    st.session_state.pop(pending_search_key_v482, None)
-                    _run_nearby_search(
-                        manual_fallback.get("latitude"),
-                        manual_fallback.get("longitude"),
-                        None,
-                        "manual",
-                        search_config=request_cfg,
-                    )
-                    st.rerun()
-            else:
-                st.session_state.pop(pending_search_key_v482, None)
-                st.session_state.pop(result_key, None)
-                st.session_state[detail_key] = ""
-                st.session_state["_nearby_search_warning"] = str(
-                    fresh_search_error.get("message") or "現在地を取得できませんでした。もう一度お試しください。"
-                )
-                st.rerun()
 
     search_notice = st.session_state.pop("_nearby_search_notice", None)
     if search_notice:
@@ -39906,7 +39903,7 @@ def page_nearby():
     active_open_key = lunch_open_key if kind == "lunch" else open_key
     open_now_only = bool(GOOGLE_PLACES_API_KEY and str(st.session_state.get(active_open_key) or "all") == "open")
     current_cfg = {"kind":kind,"subkind":subkind,"radius_m":radius_m,"budget_under_1000":budget_under_1000,"budget_limit":budget_limit,"open_now_only":open_now_only}
-    search_signature = _nearby_signature_v320(current_cfg)
+    search_signature = _nearby_signature_v320(current_cfg, latitude, longitude)
 
     saved_search = st.session_state.get(result_key)
     if not isinstance(saved_search, dict) or str(saved_search.get("signature") or "") != search_signature:
@@ -39914,7 +39911,7 @@ def page_nearby():
         message = (
             "条件を変更しました。内容を確認して、もう一度「この条件で検索」を押してください。"
             if previous_exists else
-            "条件を選んだら「この条件で検索」を押してください。検索した瞬間の現在地を取り直して周辺を調べます。"
+            "条件を選んで検索ボタンを押してください。"
         )
         st.markdown(f'<div class="nearby-search-ready">{html.escape(message)}</div>', unsafe_allow_html=True)
         return
