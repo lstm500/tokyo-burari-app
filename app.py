@@ -109,7 +109,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v655"
+APP_BUILD = "v656"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -1163,6 +1163,7 @@ PHOTO_BUCKET = secret("PHOTO_BUCKET", "burari-photos")
 GPS_TRACK_BUCKET = str(secret("GPS_TRACK_BUCKET", PHOTO_BUCKET) or PHOTO_BUCKET).strip() or PHOTO_BUCKET
 GPS_TRACK_STORAGE_MIME = "application/json" if GPS_TRACK_BUCKET != PHOTO_BUCKET else "image/jpeg"
 GPS_NATIVE_TRACK_TABLE_V338 = "burari_gps_track_points_v338"
+HOTPEPPER_API_KEY = str(secret("HOTPEPPER_API_KEY", "") or "").strip()
 GOOGLE_PLACES_API_KEY = str(secret("GOOGLE_PLACES_API_KEY", secret("GOOGLE_MAPS_API_KEY", "")) or "").strip()
 USE_FAST_MODE = str(secret("USE_FAST_MODE", "true")).lower() in {"1", "true", "yes", "on"}
 try:
@@ -43508,6 +43509,149 @@ def page_discovery_results():
                         st.caption("Google Placesで詳細を確認できませんでした。地図から施設を確認してください。")
 
 
+# Recruit Gourmet Search v1. Never persist keys, request URLs or raw provider errors.
+_HP_CREDIT = 'Powered by <a href="http://webservice.recruit.co.jp/">ホットペッパーグルメ Webサービス</a>'
+
+
+def _hp_url(value, photo=False):
+    raw = str(value or "").strip()
+    try:
+        parsed = urlparse(raw)
+        allowed = ("imgfp.hotp.jp", "imgfp.hotpepper.jp") if photo else ("www.hotpepper.jp", "hotpepper.jp")
+        if parsed.scheme == "https" and parsed.netloc.lower() in allowed:
+            return raw
+    except ValueError:
+        pass
+    return ""
+
+
+def _hp_genre_match(kind, subkind, text):
+    if kind == "snack":
+        if subkind == "食べ歩き向き":
+            return bool(re.search("テイクアウト|持ち帰り|食べ歩き|たい焼|たいやき|クレープ|ソフトクリーム|ジェラート|ドーナツ|団子|パン屋|ベーカリー", text))
+        return bool(re.search("カフェ|喫茶|スイーツ|甘味|パフェ|ケーキ|茶房|珈琲|コーヒー", text))
+    if subkind == "おまかせ":
+        return True
+    terms = [word for atom in NEARBY_LUNCH_GROUP_MEMBERS.get(subkind, ())
+             for word in NEARBY_LUNCH_ATOMIC_QUERIES.get(atom, atom).split()]
+    extra = {"パン屋": ("ブーランジェリー",), "中華・韓国": ("中華", "韓国"),
+             "寿司・海鮮": ("すし",), "焼き鳥・鶏料理": ("焼鳥",),
+             "麺類": ("らーめん", "拉麺"), "イタリアン・フレンチ": ("イタリア料理", "フランス料理")}
+    return any(word in text for word in terms + list(extra.get(subkind, ())))
+
+
+def _hp_candidates(shops, lat, lon, radius, kind, subkind):
+    results = []
+    seen = set()
+    for shop in shops:
+        if not isinstance(shop, dict):
+            continue
+        try:
+            y, x = float(shop["lat"]), float(shop["lng"])
+            if not (-90 <= y <= 90 and -180 <= x <= 180):
+                continue
+            distance = _nearby_haversine_m(lat, lon, y, x)
+            name = str(shop.get("name") or "").strip()
+            sid = str(shop.get("id") or "").strip()
+            if not name or not sid or sid in seen or distance > radius:
+                continue
+            genre = shop.get("genre") or {}
+            text = " ".join(str(v or "") for v in (
+                name, genre.get("name"), genre.get("catch"), (shop.get("sub_genre") or {}).get("name"),
+                shop.get("catch"), shop.get("other_memo")))
+            if not _hp_genre_match(kind, subkind, unicodedata.normalize("NFKC", text)):
+                continue
+            photo = (shop.get("photo") or {}).get("pc") or {}
+            image = _hp_url(photo.get("l") or photo.get("m") or photo.get("s"), photo=True)
+            results.append(dict(id="hp:"+sid, name=name, latitude=y, longitude=x,
+                                distance_m=round(distance), walk_minutes=max(1, math.ceil(distance/64)),
+                                category=genre.get("name") or "", image=image,
+                                url=_hp_url((shop.get("urls") or {}).get("pc")),
+                                address=shop.get("address"), hours=shop.get("open"),
+                                closed=shop.get("close"), child=shop.get("child")))
+            seen.add(sid)
+        except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+            continue
+    return sorted(results, key=lambda p: p["distance_m"])
+
+
+def _hp_search(lat, lon, radius, kind, subkind):
+    # Only one request per explicit food search. The smallest supported circle is 300m.
+    scope = next(i for i, limit in enumerate((300, 500, 1000, 2000, 3000), 1) if radius <= limit)
+    params = dict(key=HOTPEPPER_API_KEY, format="json", datum="world", lat=round(lat, 5),
+                  lng=round(lon, 5), range=scope, count=100)
+    if kind == "lunch" and subkind != "パン屋":
+        params["lunch"] = 1
+    if kind == "snack" and subkind == "店内中心":
+        params["genre"] = "G014"
+    req = Request("https://webservice.recruit.co.jp/hotpepper/gourmet/v1/?" + urlencode(params),
+                  headers={"Accept": "application/json"})
+    try:
+        with urlopen(req, timeout=3.5) as response:
+            result = json.loads(response.read(4000000))["results"]
+        if result.get("error"):
+            err = result["error"]
+            item = err[0] if isinstance(err, list) else err
+            code = str(item.get("code", ""))
+            return {"error": "APIエラー" + (" " + code if code.isdigit() else "")}
+        shops = result.get("shop", [])
+        if not isinstance(shops, list):
+            return {"error": "応答形式を確認できません"}
+        return {"places": _hp_candidates(shops, lat, lon, radius, kind, subkind)}
+    except HTTPError as exc:
+        return {"error": f"HTTP {exc.code}"}
+    except (TimeoutError, URLError):
+        return {"error": "通信できませんでした"}
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return {"error": "応答を読み取れませんでした"}
+
+
+def _hp_match(row, places):
+    # Never transfer reviews or photos by proximity alone, especially in station buildings.
+    def normalized(s):
+        return re.sub(r"[\s・]+", "", unicodedata.normalize("NFKC", str(s or "")).casefold())
+    name = normalized(row["name"])
+    matches = [i for i,p in enumerate(places) if name and normalized(p.get("name")) == name
+               and _nearby_haversine_m(row["latitude"], row["longitude"],
+                                       p.get("latitude"), p.get("longitude")) <= 35]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _hp_photo(row):
+    if row.get("image"):
+        src = html.escape(row["image"], quote=True)
+        st.markdown(f'<img loading="lazy" referrerpolicy="no-referrer" src="{src}" '
+                    'alt="店舗写真" style="max-width:100%;max-height:210px;border-radius:10px">'
+                    '<div class="nearby-attribution">画像提供：ホットペッパー グルメ</div>',
+                    unsafe_allow_html=True)
+
+
+def _hp_render(rows, open_only, budget, has_primary):
+    if not rows:
+        return
+    title = f"ホットペッパーグルメ・近い順（{len(rows)}件）"
+    with st.expander(title + ("・営業中かは未確認" if open_only else ""), expanded=not has_primary and not open_only):
+        note = "営業中かどうかは店舗ページでご確認ください。"
+        if budget:
+            note += f" 昼・おやつの価格情報がないため、{budget:,}円以下の絞り込み対象外です。"
+        st.caption(note)
+        for row in rows:
+            with st.container(border=True):
+                st.markdown('<div class="nearby-place-title">' + html.escape(row["name"]) + '</div>',
+                            unsafe_allow_html=True)
+                st.caption(str(row["category"]) + " ・ " + _nearby_distance_text(row))
+                _hp_photo(row)
+                details = [str(row[k]) for k in ("hours", "child", "address") if row.get(k)]
+                if row.get("closed"):
+                    details.insert(1, "定休日 " + str(row["closed"]))
+                if details:
+                    st.markdown('<div class="nearby-place-sub">' + html.escape(" ／ ".join(details)) +
+                                '</div>', unsafe_allow_html=True)
+                if row["url"]:
+                    st.link_button("ホットペッパーで店舗を見る", row["url"], use_container_width=True)
+                render_route_launcher_v412(row, label="徒歩で案内", key="hp_route_" + row["id"])
+
+
 def page_nearby():
     page_top(
         "📍 近くに寄る",
@@ -43914,7 +44058,10 @@ def page_nearby():
         st.session_state[detail_key] = ""
         # v319: reverse geocoding runs beside the provider lookup instead of before it.
         # The fresh high-accuracy GPS coordinate is still the sole basis of the search.
-        label_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="burari-nearby-label")
+        use_hp = kind in ("lunch", "snack") and bool(HOTPEPPER_API_KEY)
+        label_pool = ThreadPoolExecutor(max_workers=2 if use_hp else 1, thread_name_prefix="burari-nearby-label")
+        hp_future = (_diag_submit_v640(label_pool, _hp_search, search_latitude, search_longitude,
+                                       radius_m, kind, subkind) if use_hp else None)
         if search_source == "manual":
             label_future = Future()
             label_future.set_result(manual_label)
@@ -43930,7 +44077,13 @@ def page_nearby():
                 budget_under_1000=budget_under_1000,
                 budget_limit=budget_limit,
             ) if GOOGLE_PLACES_API_KEY else None
-            if not live_result or live_result.get("error"):
+            hp = {}
+            if hp_future is not None:
+                try:
+                    hp = _diag_future_v640(hp_future, timeout=4.0)
+                except Exception:
+                    hp = {"error": "取得できませんでした"}
+            if (not live_result or live_result.get("error")) and not hp.get("places"):
                 fallback = search_nearby_quick_stops(search_latitude, search_longitude, kind, subkind, radius_m)
                 if not fallback.get("error"):
                     google_unavailable = not GOOGLE_PLACES_API_KEY or bool(live_result and live_result.get("error"))
@@ -43943,6 +44096,10 @@ def page_nearby():
                     if google_unavailable and kind == "lunch":
                         fallback["rating_sort_unavailable"] = True
                 live_result = fallback
+            if use_hp:
+                live_result = dict(live_result or {})
+                live_result["hotpepper"] = hp
+                live_result["hp_expires"] = time.time() + 3600
         try:
             fresh_label = str(_diag_future_v640(label_future, timeout=0.15) or "").strip() or "現在地付近"
         except Exception:
@@ -44045,6 +44202,24 @@ def page_nearby():
         return
 
     search_result = saved_search.get("result") if isinstance(saved_search.get("result"), dict) else {}
+    hp_matches = {}
+    hp_rows = []
+    if kind in ("lunch", "snack") and HOTPEPPER_API_KEY:
+        st.markdown(_HP_CREDIT, unsafe_allow_html=True)
+        if time.time() >= search_result.get("hp_expires", 0):
+            search_result.pop("hotpepper", None)
+            st.caption("ホットペッパーの最新情報は再検索で取得できます。")
+        hp = search_result.get("hotpepper") or {}
+        if hp.get("error"):
+            st.caption("ホットペッパーグルメの取得失敗（" + hp["error"] + "）")
+        primary = (search_result.get("places") or [])[:6]
+        for row in hp.get("places", []):
+            match = _hp_match(row, primary)
+            if match is not None:
+                hp_matches.setdefault(match, row)
+            elif len(hp_rows) < 6:
+                hp_rows.append(row)
+        _hp_render(hp_rows, open_now_only, budget_limit if kind == "lunch" else (1000 if budget_under_1000 else None), bool(primary))
     error = str(search_result.get("error") or "")
     if error:
         st.warning(error)
@@ -44055,6 +44230,8 @@ def page_nearby():
         return
 
     places = list(search_result.get("places") or [])[:6]
+    if hp_rows and not places:
+        return
     provider = str(search_result.get("provider") or "OpenStreetMap")
     if bool(search_result.get("open_filter_unavailable")):
         st.warning("Google Placesに接続できなかったため、今回は『営業中だけ』の絞り込みを外して候補を表示しています。")
@@ -44065,7 +44242,7 @@ def page_nearby():
 
     st.divider()
     st.markdown("### ランチ候補（口コミ補正評価順）" if kind == "lunch" else ("### ☔ 雨の日の観光候補" if kind == "rain_sightseeing" else "### 今ちょっと寄るなら"))
-    if not GOOGLE_PLACES_API_KEY:
+    if not GOOGLE_PLACES_API_KEY and not (kind in ("lunch", "snack") and HOTPEPPER_API_KEY):
         st.info("写真表示を使うには Streamlit Secrets に `GOOGLE_PLACES_API_KEY` を追加してください。検索自体はこのまま利用できます。")
     if not places:
         if kind == "snack":
@@ -44084,6 +44261,7 @@ def page_nearby():
     for index, place in enumerate(places, start=1):
         pid = str(place.get("id") or f"p{index}")
         place_key = hashlib.sha1(pid.encode("utf-8")).hexdigest()[:12]
+        hp_match = hp_matches.get(index - 1)
         preview = preview_images[index - 1] if index - 1 < len(preview_images) else ""
         with st.container(border=True):
             st.markdown(f'<div class="nearby-place-title">{index}. {html.escape(str(place.get("name") or "候補"))}</div>', unsafe_allow_html=True)
@@ -44102,7 +44280,7 @@ def page_nearby():
                 if rating_text:
                     status_html += f'<span class="nearby-pill unknown">Google {html.escape(rating_text)}</span>'
             elif rating_text:
-                status_html += f'<span class="nearby-pill rating">{html.escape(rating_text)}</span>'
+                status_html += f'<span class="nearby-pill rating">Google {html.escape(rating_text)}</span>'
             elif kind == "lunch":
                 status_html += '<span class="nearby-pill unknown">★ 評価なし</span>'
             budget_text = _nearby_budget_text(place)
@@ -44113,6 +44291,8 @@ def page_nearby():
             st.markdown('<div class="nearby-status-row">' + status_html + '</div>', unsafe_allow_html=True)
             if preview:
                 st.markdown(f'<div class="nearby-photo-wrap"><img src="{html.escape(preview, quote=True)}" alt="{html.escape(str(place.get("name") or "候補"))}の参考写真"></div>', unsafe_allow_html=True)
+            elif hp_match and hp_match.get("image"):
+                _hp_photo(hp_match)
             else:
                 icon = "🍡" if kind == "snack" else ("🍽️" if kind == "lunch" else ("☔" if kind == "rain_sightseeing" else "🏛️"))
                 st.markdown(f'<div class="nearby-photo-placeholder">{icon}</div>', unsafe_allow_html=True)
@@ -44125,6 +44305,8 @@ def page_nearby():
             if extras:
                 st.markdown('<div class="nearby-place-sub">' + html.escape(" ／ ".join(extras)) + '</div>', unsafe_allow_html=True)
 
+            if hp_match and hp_match.get("url"):
+                st.link_button("ホットペッパーで店舗を見る", hp_match["url"], use_container_width=True)
             detail_col, route_col = st.columns([1, 1.45])
             with detail_col:
                 can_show = bool(place.get("photo_refs")) or bool(place.get("google_place_id"))
