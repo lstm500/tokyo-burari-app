@@ -1,3 +1,4 @@
+# v676: Performance log records itself: every screen redraw notes what triggered it, and a short per-redraw summary is saved in the background (at most every 30s), so a later export includes past sessions without repeating the slow operation.
 # v675: Saving the performance log looked for its download button in the outer page of Streamlit Cloud (the app runs in a frame there), never found it and timed out. It now looks in the page the app itself is in.
 # v674: Speed: the storage inventory (one list request per folder, 200+ in a row) has its own worker pool, so photo-URL signing and replay/tag/home reads no longer queue behind it.
 # v673: Rhythm needs about 20 seconds of tapping for a tempo that holds to the end of a 5-minute song (measured: 4 taps 15%, 8s 55-60%, 15s 90-97%, 20s 98-100%). The panel counts down, saves by itself at 20 seconds, and says so when a shorter tap was saved.
@@ -128,7 +129,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v675"
+APP_BUILD = "v676"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -4823,6 +4824,7 @@ def _perf_begin_run_v457():
         run_id = 1
     st.session_state["_performance_run_id_v457"] = run_id
     st.session_state["_performance_current_run_v457"] = run_id
+    _perf_note_run_v676(run_id)
     return run_id
 
 
@@ -4895,6 +4897,205 @@ def _perf_call_untraced_v640(phase, func, *args, force=False, meta=None, **kwarg
         detail = dict(meta or {})
         detail["status"] = status
         _perf_log_v457(phase, started_at=started, meta=detail, force=True)
+
+
+# ---------------------------------------------------------------------------
+# v676: the log records itself. (1) Each run notes which widget/component value
+# changed, so a chain of reruns can be traced to its trigger. (2) A short summary of
+# every run is kept and saved in the background, so an export made later also holds
+# earlier sessions. Names and timings only: never a widget's value.
+PERF_RUNS_KEY_V676 = "_perf_runs_v676"
+PERF_RUNS_CHUNK_V676 = 200
+PERF_RUNS_FILE_RE_V676 = r"\d{8}_[0-9a-f]{12}_\d{3}\.json"
+
+
+def _perf_brief_v676(value, depth=0):
+    """Bounded text of a value: enough to tell that it changed, never a large repr."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        if len(value) <= 4096:
+            return "s" + hashlib.md5(value.encode("utf-8", "replace")).hexdigest()[:12] if value else "s"
+        return "s%d:%s" % (len(value), hashlib.md5(value[:256].encode("utf-8", "replace")).hexdigest()[:8])
+    if isinstance(value, (bytes, bytearray)):
+        return "b%d" % len(value)
+    if depth >= 3:
+        return type(value).__name__
+    if isinstance(value, dict):
+        return "{%d:%s}" % (len(value), ",".join(str(k)[:40] + "=" + _perf_brief_v676(v, depth + 1) for k, v in list(value.items())[:12]))
+    if isinstance(value, (list, tuple)):
+        return "[%d:%s]" % (len(value), ",".join(_perf_brief_v676(v, depth + 1) for v in list(value)[-6:]))
+    return type(value).__name__
+
+
+def _perf_trigger_v676():
+    """Names of the widgets/components whose value changed for this run ('' = none:
+    st.rerun(), a reconnect, or the first run)."""
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+    ctx = get_script_run_ctx()
+    states = ctx.session_state._state._new_widget_state.states
+    previous = st.session_state.get("_perf_widget_sig_v676")
+    first = not isinstance(previous, dict)
+    previous = previous if isinstance(previous, dict) else {}
+    current, changed = {}, []
+    for wid, state in list(states.items())[:400]:
+        value = getattr(state, "value", None)
+        events = ""
+        if hasattr(value, "WhichOneof"):          # not yet decoded: read the field as it is
+            field = value.WhichOneof("value")
+            value = getattr(value, field) if field else None
+            if field == "json_value" and isinstance(value, str):
+                events = ",".join(dict.fromkeys(re.findall(r'"event"\s*:\s*"([^"]{1,40})"', value[:4000])))
+        elif isinstance(value, list):
+            events = ",".join(dict.fromkeys(str(x.get("event"))[:40] for x in value[-6:] if isinstance(x, dict) and x.get("event")))
+        brief = _perf_brief_v676(value)
+        current[str(wid)] = brief
+        idle = brief in ("None", "False", "s", "[0:]", "{0:}", "0") or (isinstance(value, str) and value in ("[]", "{}", "null"))
+        if first or idle or previous.get(str(wid)) == brief:
+            continue
+        name = re.sub(r"^.*\$\$ID-[0-9a-f]+-", "", str(wid))
+        name = re.sub(r"__events$", "", name)[:60]
+        changed.append(name + (":" + events if events else ""))
+    st.session_state["_perf_widget_sig_v676"] = current
+    return ", ".join(changed[:8]), len(changed), len(current)
+
+
+def _perf_close_run_v676(run_id):
+    """Summarise one finished run from its log rows (a few hundred bytes)."""
+    rows = st.session_state.get(PERF_LOG_KEY_V457)
+    picked = []
+    for row in reversed(rows if isinstance(rows, list) else []):
+        number = int(row.get("run") or 0)
+        if number == run_id:
+            picked.append(row)
+        elif number < run_id:
+            break
+        if len(picked) >= 600:
+            break
+    if not picked:
+        return None
+    picked.reverse()
+    value = lambda phase: next((float(r.get("ms") or 0) for r in picked if r.get("phase") == phase), 0.0)
+    slow = sorted(((str(r.get("phase")), float(r.get("ms") or 0)) for r in picked
+                   if float(r.get("ms") or 0) >= 30 and not str(r.get("phase")).startswith(("script:", "rerun_total"))),
+                  key=lambda pair: -pair[1])[:8]
+    trigger = next((r.get("meta") or {} for r in picked if r.get("phase") == "run:trigger"), {})
+    return {"run": run_id, "at_ms": int(picked[0].get("at_ms") or 0), "page": str(picked[-1].get("page") or ""),
+            "trigger": str(trigger.get("changed") or ""), "trigger_count": int(trigger.get("count") or 0),
+            "before_main_ms": round(value("script:before_main"), 1),
+            "script_ms": round(value("script:total_to_ui_generated"), 1),
+            "slow": [[phase, round(ms, 1)] for phase, ms in slow]}
+
+
+@st.cache_resource(show_spinner=False)
+def _perf_runs_jobs_v676():
+    return {"executor": ThreadPoolExecutor(max_workers=1, thread_name_prefix="burari-perf-save"),
+            "read": ThreadPoolExecutor(max_workers=4, thread_name_prefix="burari-perf-read")}
+
+
+def _perf_runs_store_v676(client, path, blob):
+    try:
+        client.storage.from_(GPS_TRACK_BUCKET).upload(path=path, file=blob,
+            file_options={"content-type": GPS_TRACK_STORAGE_MIME, "cache-control": "0", "upsert": "true"})
+        return True
+    except Exception:
+        return False   # a diagnostic never disturbs the app
+
+
+def _perf_runs_save_v676(force=False):
+    """Upload the summaries not yet saved: background, one small file per 200 runs."""
+    runs = st.session_state.get(PERF_RUNS_KEY_V676)
+    if not isinstance(runs, list) or not runs:
+        return
+    saved = int(st.session_state.get("_perf_runs_saved_v676") or 0)
+    now = time.monotonic()
+    if len(runs) <= saved or (not force and now - float(st.session_state.get("_perf_runs_saved_at_v676") or 0.0) < 30.0):
+        return
+    future = st.session_state.get("_perf_runs_future_v676")
+    if future is not None and not future.done():
+        return
+    owner = _salt_owner_v609()                    # raises before login: nothing is saved then
+    session = str(st.session_state.setdefault("_perf_session_v466", uuid.uuid4().hex))[:12]
+    day = str(st.session_state.setdefault("_perf_runs_day_v676", now_jst().strftime("%Y%m%d")))
+    offset = int(st.session_state.get("_perf_runs_offset_v676") or 0)   # summaries dropped from the front
+    client = supabase_client()
+    jobs = _perf_runs_jobs_v676()
+    first_chunk, last_chunk = (offset + saved) // PERF_RUNS_CHUNK_V676, (offset + len(runs) - 1) // PERF_RUNS_CHUNK_V676
+    for chunk in range(first_chunk, last_chunk + 1):
+        start = max(0, chunk * PERF_RUNS_CHUNK_V676 - offset)
+        part = runs[start:(chunk + 1) * PERF_RUNS_CHUNK_V676 - offset]
+        body = {"schema": "burari_perf_runs_v676", "owner": owner, "build": APP_BUILD, "session": session,
+                "chunk": chunk, "saved_at": now_jst().isoformat(), "runs": part}
+        path = f"salt_bread_v609/{owner}/perf/{day}_{session}_{chunk:03d}.json"
+        future = jobs["executor"].submit(_perf_runs_store_v676, client, path,
+                                         json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+    st.session_state["_perf_runs_future_v676"] = future
+    st.session_state["_perf_runs_saved_v676"] = len(runs)
+    st.session_state["_perf_runs_saved_at_v676"] = now
+
+
+def _perf_note_run_v676(run_id):
+    """Called at the start of every run. Never raises."""
+    try:
+        if run_id > 1:
+            summary = _perf_close_run_v676(run_id - 1)
+            if summary:
+                runs = st.session_state.get(PERF_RUNS_KEY_V676)
+                runs = runs if isinstance(runs, list) else []
+                runs.append(summary)
+                if len(runs) > 3000:
+                    drop = len(runs) - 3000
+                    runs = runs[drop:]
+                    st.session_state["_perf_runs_offset_v676"] = int(st.session_state.get("_perf_runs_offset_v676") or 0) + drop
+                    st.session_state["_perf_runs_saved_v676"] = max(0, int(st.session_state.get("_perf_runs_saved_v676") or 0) - drop)
+                st.session_state[PERF_RUNS_KEY_V676] = runs
+    except Exception:
+        pass
+    try:
+        changed, count, widgets = _perf_trigger_v676()
+        _perf_log_v457("run:trigger", duration_ms=0, meta={"changed": changed, "count": count, "widgets": widgets}, force=True)
+    except Exception as exc:
+        _perf_log_v457("run:trigger", duration_ms=0, meta={"changed": "", "count": 0, "unavailable": type(exc).__name__}, force=True)
+    try:
+        _perf_runs_save_v676()
+    except Exception:
+        pass
+
+
+def _perf_runs_history_v676(limit=24, keep=120, timeout=8.0):
+    """Summaries saved by earlier sessions (newest files first). Also trims old files."""
+    owner = _salt_owner_v609()
+    bucket = supabase_client().storage.from_(GPS_TRACK_BUCKET)
+    folder = f"salt_bread_v609/{owner}/perf"
+    options = {"limit": 1000, "offset": 0, "sortBy": {"column": "name", "order": "desc"}}
+    try:
+        listing = bucket.list(folder, options)
+    except TypeError:
+        listing = bucket.list(path=folder, options=options)
+    names = sorted((str(item.get("name") or "") for item in _coerce_storage_list_rows(listing)
+                    if re.fullmatch(PERF_RUNS_FILE_RE_V676, str(item.get("name") or ""))), reverse=True)
+    def load(name):
+        try:
+            data = json.loads(_storage_bytes(bucket.download(folder + "/" + name)).decode())
+            return data if data.get("schema") == "burari_perf_runs_v676" and data.get("owner") == owner else None
+        except Exception:
+            return None
+    jobs = _perf_runs_jobs_v676()
+    futures = [jobs["read"].submit(load, name) for name in names[:limit]]
+    deadline = time.monotonic() + float(timeout)
+    files = []
+    for future in futures:
+        try:
+            data = future.result(timeout=max(0.1, deadline - time.monotonic()))
+        except Exception:
+            data = None
+        if data:
+            data.pop("owner", None)
+            files.append(data)
+    if len(names) > keep:                          # only this log's own files, oldest first
+        old = [folder + "/" + name for name in names[keep:keep + 100]]
+        jobs["executor"].submit(lambda: bucket.remove(old))
+    return {"files_found": len(names), "files_read": len(files), "files": files}
 
 
 def _performance_log_text_v457():
@@ -4974,10 +5175,18 @@ def _render_interaction_export_v465():
         payload = getattr(result, 'snapshot', None)
         if isinstance(payload, dict) and payload.get('token') and payload['token'] not in (token, st.session_state.get('_perf_export_error_v640')):
             sink = st.session_state.get('_diag_sink_v640')
+            # v676: also what earlier sessions saved, so nothing has to be repeated for a log.
+            try:
+                _perf_runs_save_v676(force=True)
+                run_history = _perf_runs_history_v676()
+            except Exception as history_error:
+                run_history = {'error': type(history_error).__name__, 'files': []}
             with _DiagSpanV640('export:json'):
                 body = {'format': 'burari_diagnostics_v640', 'build': APP_BUILD,
                         'browser': payload.get('browser'),
                         'server': list(st.session_state.get(PERF_LOG_KEY_V457) or []),
+                        'runs': list(st.session_state.get(PERF_RUNS_KEY_V676) or []),
+                        'run_history': run_history,
                         'detailed_spans': sink.snapshot() if sink is not None else {},
                         'server_dropped_rows': st.session_state.get('_perf_dropped_v466', 0),
                         'gps_native_diagnostic': st.session_state.get('_gps_native_diag_v491') or {},
