@@ -1,3 +1,4 @@
+# v671: Rhythm on the movie is goal-first: a few taps and the photos follow the beat at once (no count, no register button, saved automatically, the movie keeps playing). A later short re-tap corrects drift.
 # v670: Rhythm taps use the touch time reported by the device (not the time the busy page got to handle it); a readable tempo can always be registered.
 # v669: Rhythm taps are read tolerantly: uneven hand taps, a skipped beat or a double tap no longer block registration.
 # v668: Rhythm panel shows its build number; taps are taken from pointer/touch/mouse/click (deduplicated) and only a 4 s pause restarts the count.
@@ -123,7 +124,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v670"
+APP_BUILD = "v671"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23425,9 +23426,9 @@ def _voice_duration_value_ms_v469(meta):
 # taps = [{p: device-clock seconds, s: song-clock seconds}]. The tempo is read from the
 # device clock only; the song clock is used just to place the beats inside the song.
 _BEAT_FIT_JS_V669 = r"""
-function burariFitBeatTapsV669(taps) {
+function burariFitBeatTapsV669(taps, minTaps = 8, hintBpm = 0, knownBpm = 0) {
   const n = taps.length;
-  if (n < 8) return null;
+  if (n < minTaps) return null;
   const median = (values) => { const v = values.slice().sort((a, b) => a - b), m = v.length >> 1; return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2; };
   const regress = (pairs) => {
     const m = pairs.length; let sx = 0, sy = 0, sxx = 0, sxy = 0;
@@ -23461,16 +23462,23 @@ function burariFitBeatTapsV669(taps) {
   const steady = kept.length >= Math.max(8, Math.ceil(pairs.length * 0.7)) && rms < 0.13 * line.slope;
   // Recorded music almost always has a whole-number tempo; taps cannot measure decimals,
   // and a tiny tempo error drifts off the beat over a long song.
-  let bpm = 60 / line.slope, anchor = line.intercept;
-  if (Math.abs(bpm - Math.round(bpm)) < 0.45) {
-    bpm = Math.round(bpm);
+  let bpm = 60 / line.slope, anchor = line.intercept, hinted = false, known = false;
+  // v671: when the song's published tempo (or its half/double) agrees with the taps,
+  // use it: it is exact, while a handful of taps is only approximate.
+  for (const candidate of (hintBpm > 0 ? [hintBpm, hintBpm * 2, hintBpm / 2] : [])) {
+    if (candidate >= 40 && candidate <= 240 && Math.abs(bpm / candidate - 1) < 0.05) { bpm = candidate; hinted = true; break; }
+  }
+  // A tempo already in use for this song: with it, a short burst only has to find the position.
+  if (!hinted && knownBpm >= 40 && knownBpm <= 240 && Math.abs(bpm / knownBpm - 1) < 0.05) { bpm = knownBpm; known = true; }
+  if (hinted || known || Math.abs(bpm - Math.round(bpm)) < 0.45) {
+    if (!hinted && !known) bpm = Math.round(bpm);
     let sum = 0; for (const [i, t] of kept) sum += t - (60 / bpm) * i;
     anchor = sum / kept.length;
   }
   const offset = median(taps.map(tap => tap.s - tap.p));     // device clock -> song clock
   let songAnchor = anchor + offset; const beat = 60 / bpm;
   if (songAnchor < 0) songAnchor += Math.ceil(-songAnchor / beat) * beat;
-  return {bpm, anchor: songAnchor, steady, used: kept.length, total: pairs.length, beat: line.slope, spread: rms / line.slope};
+  return {bpm, anchor: songAnchor, steady, hinted, known, used: kept.length, total: pairs.length, beat: line.slope, spread: rms / line.slope};
 }
 // v670: the moment the finger touched, as reported by the device. While the page is busy
 // (decoding the next photo), the handler runs late; the event's own timestamp does not.
@@ -24165,6 +24173,81 @@ def _normalize_music_beats_v665(raw):
     return beats
 
 
+def _music_bpm_hints_session_key_v671():
+    return f"_music_bpm_hints_v671_{current_family_key()}_{current_member_key()}"
+
+
+def _normalize_bpm_hints_v671(raw):
+    """{video_id: bpm} - 0 means "asked, not known", so the question is never repeated."""
+    hints = {}
+    for video_id, value in (raw.items() if isinstance(raw, dict) else []):
+        video_id = str(video_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,15}", video_id):
+            continue
+        try:
+            bpm = int(round(float(value or 0)))
+        except (TypeError, ValueError):
+            continue
+        hints[video_id] = bpm if 40 <= bpm <= 240 else 0
+    return dict(list(hints.items())[-300:])
+
+
+def ensure_bpm_hint_v671(video_id, title="", author=""):
+    """Published tempo of the song, looked up once per video and kept. Used only to
+    correct a tapped tempo that already agrees with it; never on its own."""
+    video_id = str(video_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,15}", video_id):
+        return {}
+    key = _music_bpm_hints_session_key_v671()
+    if not isinstance(st.session_state.get(key), dict):
+        try:
+            get_saved_music_library(force=True)
+        except Exception:
+            return {}
+    hints = dict(st.session_state.get(key) or {})
+    if video_id in hints:
+        return hints
+    title, author = str(title or "").strip(), str(author or "").strip()
+    if not title:
+        try:
+            meta = fetch_youtube_oembed(youtube_watch_url(video_id))
+            title, author = str(meta.get("title") or "").strip(), str(meta.get("author_name") or "").strip()
+        except Exception:
+            title = ""
+    bpm = 0
+    if title:
+        schema = {
+            "type": "object",
+            "properties": {"bpm": {"type": "integer"}, "confidence": {"type": "string"}},
+            "required": ["bpm", "confidence"],
+            "additionalProperties": False,
+        }
+        prompt = f"""
+次のYouTube動画で流れる楽曲のテンポ（BPM、1分間の拍数）を答えてください。
+- 動画タイトル: {title}
+- 投稿者: {author or '不明'}
+ルール:
+- その楽曲のBPMを知っている場合だけ、整数で bpm を返す。confidence は high / medium / low。
+- 曲を特定できない、またはBPMを知らない場合は bpm を 0、confidence を low にする。推測で数値を作らない。
+""".strip()
+        try:
+            answer = ask_json(prompt, "burari_song_bpm_v671", schema, 300)
+            guessed = int(answer.get("bpm") or 0)
+            if str(answer.get("confidence") or "").strip().lower() in {"high", "medium"} and 40 <= guessed <= 240:
+                bpm = guessed
+        except Exception:
+            # Not stored: ask again in a later session, but never twice in this one.
+            hints[video_id] = 0
+            st.session_state[key] = hints
+            return hints
+    hints[video_id] = bpm
+    try:
+        _write_saved_music_library(get_saved_music_library(force=True), hints=hints)
+    except Exception:
+        st.session_state[key] = _normalize_bpm_hints_v671(hints)
+    return dict(st.session_state.get(key) or hints)
+
+
 def get_music_beats_v665():
     """Tapped tempo per YouTube video. Lives beside the song library (same sentinel row)."""
     key = _music_beats_session_key_v665()
@@ -24239,10 +24322,12 @@ def get_saved_music_library(force=False):
     st.session_state[cache_key] = items
     st.session_state[_music_beats_session_key_v665()] = _normalize_music_beats_v665(
         review_json.get("beats") if isinstance(review_json, dict) else {})
+    st.session_state[_music_bpm_hints_session_key_v671()] = _normalize_bpm_hints_v671(
+        review_json.get("bpm_hints") if isinstance(review_json, dict) else {})
     return list(items)
 
 
-def _write_saved_music_library(items, beats=None):
+def _write_saved_music_library(items, beats=None, hints=None):
     normalized = []
     seen = set()
     for raw in list(items or [])[:50]:
@@ -24272,11 +24357,15 @@ def _write_saved_music_library(items, beats=None):
         stored_json = (row or {}).get("review_json") or {}
         beats = stored_json.get("beats") if isinstance(stored_json, dict) else {}
     beats = _normalize_music_beats_v665(beats)
+    if hints is None:
+        stored_json = (row or {}).get("review_json") or {}
+        hints = stored_json.get("bpm_hints") if isinstance(stored_json, dict) else {}
+    hints = _normalize_bpm_hints_v671(hints)
     payload = {
         "family_key": current_family_key(),
         "member_key": current_member_key(),
         "review_month": MUSIC_LIBRARY_REVIEW_DATE,
-        "review_json": {"_record_type": "music_library", "items": normalized, "beats": beats},
+        "review_json": {"_record_type": "music_library", "items": normalized, "beats": beats, "bpm_hints": hints},
         "updated_at": now_value,
     }
     if row:
@@ -24294,6 +24383,7 @@ def _write_saved_music_library(items, beats=None):
     normalized = _sorted_music_library_v469(normalized)
     st.session_state[_music_library_session_key()] = normalized
     st.session_state[_music_beats_session_key_v665()] = beats
+    st.session_state[_music_bpm_hints_session_key_v671()] = hints
     return normalized
 
 
@@ -28278,24 +28368,23 @@ _REPLAY_BEAT_PANEL_HTML_V666 = """
   #burariBeatOpen.burari-beat-on {background:#14532d;}
   #burariBeatPanel {margin-top:.5rem;padding:.6rem;border-radius:14px;background:rgba(255,255,255,.1);color:#fff;}
   #burariBeatPanel[hidden] {display:none;}
-  /* v670: the tap button comes first and the text below keeps a fixed height, so the
+  /* The tap button comes first and the text below keeps a fixed height, so the
      button never moves under the finger while the message changes. */
   #burariBeatState {font-size:13px;line-height:1.5;margin-top:.5rem;min-height:4.5em;}
-  #burariBeatTap {width:100%;min-height:72px;border-radius:14px !important;background:#fde68a;color:#422006;font-size:15px !important;line-height:1.35;touch-action:manipulation;user-select:none;-webkit-user-select:none;}
+  #burariBeatTap {width:100%;min-height:72px;border-radius:14px !important;background:#fde68a;color:#422006;font-size:15px !important;line-height:1.35;touch-action:manipulation;user-select:none;-webkit-user-select:none;box-shadow:0 0 0 0 rgba(255,255,255,0);}
+  #burariBeatTap.is-beat {box-shadow:0 0 0 4px #fff;}
   #burariBeatTap.is-hit {background:#f59e0b;}
   .burari-beat-actions {display:flex;gap:.4rem;margin-top:.5rem;}
   .burari-beat-actions button {flex:1;min-width:0;padding:.6rem .4rem;background:#e5edf8;color:#123;white-space:nowrap;}
   .burari-beat-actions button[hidden] {display:none;}
-  #burariBeatSave {background:#16a34a !important;color:#fff !important;}
 </style>
-<div class="burari-beat" id="burariBeat" data-video-id="__VIDEO_ID__" data-bpm="__BPM__">
+<div class="burari-beat" id="burariBeat">
   <button id="burariBeatOpen" type="button"></button>
   <div id="burariBeatPanel" hidden>
-    <button id="burariBeatTap" type="button">&#129345; 曲のリズムに合わせて<br>ここをタップ</button>
+    <button id="burariBeatTap" type="button">&#129345; 曲に合わせて<br>ここを数回タップ</button>
     <div id="burariBeatState"></div>
     <div class="burari-beat-actions">
-      <button id="burariBeatSave" type="button" hidden>このリズムを登録</button>
-      <button id="burariBeatRemove" type="button" hidden>登録を消す</button>
+      <button id="burariBeatRemove" type="button" hidden>リズム同期をやめる</button>
       <button id="burariBeatClose" type="button">とじる</button>
     </div>
     <div id="burariBeatBuild" data-build="__BUILD__" style="margin-top:.35rem;text-align:right;font-size:10px;opacity:.55;">__BUILD__</div>
@@ -28303,58 +28392,58 @@ _REPLAY_BEAT_PANEL_HTML_V666 = """
 </div>
 """
 
+# v671: goal-first rhythm panel. The aim is "photos change on the beat", so a few taps
+# take effect immediately on the running movie; there is nothing to count or confirm.
 _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
 (() => {
   const box = document.getElementById('burariBeat');
   if (!box) return;
-  const videoId = box.dataset.videoId || '', savedBpm = Number(box.dataset.bpm || 0);
   const openButton = document.getElementById('burariBeatOpen'), panel = document.getElementById('burariBeatPanel');
   const state = document.getElementById('burariBeatState'), tap = document.getElementById('burariBeatTap');
-  const saveButton = document.getElementById('burariBeatSave'), removeButton = document.getElementById('burariBeatRemove');
-  let taps = [], fit = null, sent = false, lastTapAt = 0;
-  const playing = () => {
-    try { return Boolean(burariReplayPlaybackActive && burariPlayer && burariPlayer.getPlayerState && burariPlayer.getPlayerState() === 1 && !burariMusicWindowEnded && !burariMusicSourceEnded); } catch (_) { return false; }
-  };
+  const removeButton = document.getElementById('burariBeatRemove'), build = document.getElementById('burariBeatBuild');
+  let taps = [], base = null, lastTapAt = 0, saveTimer = 0, dirty = false, note = '';
+  const current = () => (burariBeatSecondsV665 > 0 ? {beat: burariBeatSecondsV665, anchor: burariBeatAnchorV665} : null);
+  const active = () => { try { return Boolean(burariReplayPlaybackActive && !burariMusicWindowEnded && !burariMusicSourceEnded); } catch (_) { return false; } };
   const grow = () => {
     try { const frame = window.frameElement, need = document.documentElement.scrollHeight; if (frame && need > frame.clientHeight) frame.style.height = `${need + 8}px`; } catch (_) {}
   };
-  const render = (message = '') => {
-    openButton.textContent = savedBpm ? `\u{1F941} リズム同期中（1分間に約${Math.round(savedBpm)}拍）・合わせ直す` : '\u{1F941} リズムを合わせる';
-    openButton.classList.toggle('burari-beat-on', Boolean(savedBpm));
+  const render = () => {
+    const now = current();
+    openButton.textContent = now ? `\u{1F941} リズム同期中・合わせ直す` : '\u{1F941} リズムを合わせる';
+    openButton.classList.toggle('burari-beat-on', Boolean(now));
     openButton.hidden = !panel.hidden;
-    const n = taps.length;
-    let text = savedBpm ? 'ムービーを再生しながらタップし直すと、登録を上書きできます。'
-      : '「▶ 再生」でムービーを流しながら、手拍子のつもりで15秒ほどタップし続けてください。多少ずれても大丈夫です。写真の切り替えが曲のリズムに合うようになります。';
-    saveButton.hidden = true;
-    // v669: what matters for an exact tempo is how long the tapping lasts (15 seconds).
-    const span = n > 1 ? taps[n - 1].p - taps[0].p : 0, enough = span >= 15 && n >= 12;
-    if (n > 0 && !enough) text = `タップ ${n}回。そのまま続けてください（あと約${Math.max(1, Math.ceil(15 - span))}秒）`;
-    else if (enough && fit) {
-      // v670: never block. An uneven reading is still offered, with an honest note.
-      text = `読み取れました：1分間に約${Math.round(fit.bpm)}拍。「このリズムを登録」を押してください。` + (fit.steady ? '' : '（タップにばらつきがあります。続けてタップすると正確になります）');
-      saveButton.hidden = false;
-    }
-    else if (enough) text = `タップの間隔が広すぎるか狭すぎます（${n}回）。曲の拍に合わせて、続けてタップしてください。`;
-    state.textContent = message || text;
-    const build = document.getElementById('burariBeatBuild');
-    if (build) build.textContent = `${build.dataset.build || ''}` + (fit ? `・${n}回／間隔${fit.beat.toFixed(2)}秒／ばらつき${Math.round(fit.spread * 100)}%／採用${fit.used}/${fit.total}` : (n ? `・${n}回` : ''));
-    removeButton.hidden = !savedBpm || n > 0;
+    let text = now ? '写真は曲のリズムに合わせて切り替わります。ずれて見えたら、その場で数回タップすると直ります。'
+      : '「▶ 再生」中に、曲に合わせて数回タップしてください。すぐに写真の切り替わりがリズムに合います。';
+    if (taps.length > 0 && taps.length < 4) text = 'そのまま続けてください…';
+    else if (taps.length >= 4) text = '\u266A 合わせました。ボタンのふちの光り方が曲と合っていればOKです。続けるほど正確になり、手を止めると保存します。';
+    state.textContent = note || text;
+    removeButton.hidden = !now;
+    if (build) build.textContent = (build.dataset.build || '') + (now ? `・1分間に約${Math.round(60 / now.beat)}拍` : '');
     grow();
   };
-  const submit = (bpm, anchor) => {
-    if (sent) return;
-    let send = null;
-    try { send = window.parent.__burariBeatSubmitV666; } catch (_) {}
-    if (typeof send !== 'function') { render('登録の準備ができていません。画面を更新してからお試しください。'); return; }
-    sent = true;
-    render(bpm ? '登録しています…（ムービーは最初に戻ります）' : '登録を消しています…');
-    saveButton.hidden = true; removeButton.hidden = true;
-    try { send({video_id: videoId, bpm, anchor}); } catch (_) { sent = false; render('登録できませんでした。もう一度お試しください。'); }
+  const send = (bpm, anchor) => {
+    let submit = null;
+    try { submit = window.parent.__burariBeatSubmitV666; } catch (_) {}
+    if (typeof submit !== 'function') return false;
+    try { submit({video_id: burariBeatVideoIdV671, bpm, anchor}); return true; } catch (_) { return false; }
   };
-  // v668: some WebViews do not deliver every pointerdown. Accept whichever press event
-  // arrives first and ignore the echoes of the same press.
-  // One press arrives as pointerdown -> touchstart -> (release) mousedown -> click.
-  // A later kind shortly after an earlier kind is the same press; anything else is new.
+  // Combine this burst of taps with what was known before it. A short burst is enough
+  // to place the beat; the tempo comes from the longest evidence available.
+  const combine = (burst) => {
+    const beat = 60 / burst.bpm;
+    if (burst.hinted) return {beat, anchor: burst.anchor};          // the published tempo is exact
+    if (base && Math.abs(beat / base.beat - 1) < 0.06) {
+      const count = Math.round((burst.anchor - base.anchor) / base.beat);
+      if (Math.abs(count) >= 16) {
+        // Same song, far from the earlier taps: the distance between the two spots
+        // measures the tempo far more exactly than either burst alone.
+        const refined = (burst.anchor - base.anchor) / count;
+        if (Math.abs(refined / base.beat - 1) < 0.03) return {beat: refined, anchor: burst.anchor};
+      }
+      if (taps.length < 16) return {beat: base.beat, anchor: burst.anchor};   // keep the proven tempo, fix the position
+    }
+    return {beat, anchor: burst.anchor};
+  };
   const pressOrder = {pointerdown: 0, touchstart: 1, mousedown: 2, click: 3};
   let lastPressAt = -1e9, lastPressKind = 99;
   const onTapPress = (event) => {
@@ -28363,28 +28452,61 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     lastPressKind = kind;
     if (echo) return;
     lastPressAt = pressedAt;
-    if (sent) return;
-    let active = false;
-    try { active = Boolean(burariReplayPlaybackActive && !burariMusicWindowEnded && !burariMusicSourceEnded); } catch (_) {}
-    if (!active) { taps = []; fit = null; render('先に「▶ 再生」でムービーを再生してください。音楽が流れている間だけタップできます。'); return; }
-    // The tap is timed by the device clock; the song position is derived from it.
-    const tappedAt = pressedAt;
-    const now = burariBeatClockSecondsV665() - (performance.now() - tappedAt) / 1000;
-    if (taps.length && tappedAt - lastTapAt > 4000) taps = [];
-    lastTapAt = tappedAt;
-    taps.push({p: tappedAt / 1000, s: now}); if (taps.length > 80) taps = taps.slice(-80);
-    try { fit = burariFitBeatTapsV669(taps); } catch (_) { fit = null; }
+    if (!active()) { taps = []; note = '先に「▶ 再生」でムービーを再生してください。'; render(); return; }
+    note = '';
+    if (!taps.length || pressedAt - lastTapAt > 3000) { taps = []; base = current(); }
+    lastTapAt = pressedAt;
+    taps.push({p: pressedAt / 1000, s: burariBeatClockSecondsV665() - (performance.now() - pressedAt) / 1000});
+    if (taps.length > 80) taps = taps.slice(-80);
     tap.classList.add('is-hit'); setTimeout(() => tap.classList.remove('is-hit'), 90);
+    let burst = null;
+    let hint = 0;
+    try { const h = window.parent.__burariBpmHintV671; if (h && h.video_id === burariBeatVideoIdV671) hint = Number(h.bpm) || 0; } catch (_) {}
+    try { burst = burariFitBeatTapsV669(taps, 4, hint, (base && taps.length < 16) ? 60 / base.beat : 0); } catch (_) {}
+    if (burst) {
+      const next = combine(burst);
+      burariSetBeatV671(next.beat, next.anchor);     // takes effect on the very next photo
+      dirty = true;
+    }
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = 0;
+      const now = current();
+      if (dirty && now) {
+        dirty = false;
+        note = send(60 / now.beat, now.anchor)
+          ? '\u2705 保存しました。ずれて見えたら、その場でまた数回タップすると直ります。'
+          : 'いまの再生には反映しています。保存はできませんでした（画面を更新すると保存できます）。';
+      }
+      taps = []; render();
+    }, 1800);
     render();
   };
   for (const name of ['pointerdown', 'touchstart', 'mousedown', 'click']) tap.addEventListener(name, onTapPress, {passive: true});
-  openButton.addEventListener('click', () => { panel.hidden = false; render(); });
+  openButton.addEventListener('click', () => { panel.hidden = false; note = ''; render(); });
   document.getElementById('burariBeatClose').addEventListener('click', () => {
     if (performance.now() - lastPressAt < 700) return;   // the release of a rhythm tap, not a real "close"
-    panel.hidden = true; taps = []; fit = null; render();
+    panel.hidden = true; note = ''; render();
   });
-  saveButton.addEventListener('click', () => { if (performance.now() - lastPressAt >= 700 && fit) submit(fit.bpm, fit.anchor); });
-  removeButton.addEventListener('click', () => { if (performance.now() - lastPressAt >= 700) submit(0, 0); });
+  removeButton.addEventListener('click', () => {
+    if (performance.now() - lastPressAt < 700) return;
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
+    taps = []; dirty = false; burariSetBeatV671(0, 0); send(0, 0);
+    note = 'リズム同期をやめました。'; render();
+  });
+  // The edge of the tap button flashes on every beat the app believes in: the check is visual.
+  const pulse = () => {
+    const now = current();
+    let on = false;
+    if (now && !panel.hidden && active()) {
+      const phase = (((burariBeatClockSecondsV665() - now.anchor) / now.beat) % 1 + 1) % 1;
+      on = phase < 0.18;
+    }
+    tap.classList.toggle('is-beat', on);
+    requestAnimationFrame(pulse);
+  };
+  requestAnimationFrame(pulse);
+  window.burariBeatPanelRenderV671 = render;
   render();
 })();
 """
@@ -28401,6 +28523,10 @@ export default function(component) {
     return true;
   };
   window.__burariBeatSubmitV666 = submit;
+  // v671: saved tempos reach the player from here, not through the player's own HTML,
+  // so saving a tempo never rebuilds (restarts) a movie that is playing.
+  window.__burariBeatsV671 = (component.data && typeof component.data.beats === 'object' && component.data.beats) ? component.data.beats : {};
+  window.__burariBpmHintV671 = {video_id: String(component.data?.video_id || ''), bpm: Number(component.data?.hint_bpm || 0)};
   return () => { if (window.__burariBeatSubmitV666 === submit) delete window.__burariBeatSubmitV666; };
 }
 """
@@ -28416,12 +28542,24 @@ def _replay_beat_bridge_component_v666():
     )
 
 
-def _handle_replay_beat_bridge_v666(video_id):
+def _handle_replay_beat_bridge_v666(video_id, playback=None):
     """Receive a tempo tapped on the movie and store it before the player is built."""
+    try:
+        stored_beats = get_music_beats_v665()
+    except Exception:
+        stored_beats = {}
+    try:
+        playback = playback if isinstance(playback, dict) else {}
+        bpm_hints = ensure_bpm_hint_v671(video_id, playback.get("title"), playback.get("author_name"))
+    except Exception:
+        bpm_hints = {}
     try:
         result = _replay_beat_bridge_component_v666()(
             key="replay_beat_bridge_v666", height=1, width="stretch",
-            data={"video_id": str(video_id or "")}, on_beat_change=lambda: None,
+            data={"video_id": str(video_id or ""),
+                  "beats": {vid: {"bpm": b["bpm"], "anchor": b["anchor"]} for vid, b in stored_beats.items()},
+                  "hint_bpm": int(bpm_hints.get(str(video_id or "")) or 0)},
+            on_beat_change=lambda: None,
         )
     except Exception:
         return  # the movie itself must keep working without the bridge
@@ -28435,13 +28573,10 @@ def _handle_replay_beat_bridge_v666(video_id):
     if str(payload.get("video_id") or "") != str(video_id or ""):
         return
     try:
-        saved_beat = save_music_beat_v665(video_id, payload.get("bpm"), payload.get("anchor"))
-        if saved_beat:
-            st.toast(f"リズムを登録しました（1分間に約{round(float(saved_beat['bpm']))}拍）。")
-        else:
-            st.toast("リズムの登録を消しました。")
+        # Quiet on purpose: the player already shows the result and keeps playing.
+        save_music_beat_v665(video_id, payload.get("bpm"), payload.get("anchor"))
     except Exception as exc:
-        st.warning("リズムを登録できませんでした。もう一度お試しください。")
+        st.toast("リズムを保存できませんでした。もう一度タップしてください。")
         _perf_log_v457("replay:beat_save_error", duration_ms=0, meta={"error_type": type(exc).__name__}, force=True)
 
 
@@ -28465,22 +28600,8 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
     # A delayed current voice may finish after BGM, but no unseen photos start then.
     display_ms = max(2000, int(round(duration_seconds * 1000.0 / max(1, len(photo_items)))))
     period_label_escaped = html.escape(str(period_label or "振り返り"))
-    _handle_replay_beat_bridge_v666(video_id)
-    # v665: tapped tempo of this song (0 = not registered -> timing exactly as before).
-    beat_seconds, beat_anchor_seconds = 0.0, 0.0
-    try:
-        _beat = get_music_beats_v665().get(video_id) or {}
-        if _beat:
-            beat_seconds = round(60.0 / float(_beat["bpm"]), 6)
-            beat_anchor_seconds = round(float(_beat["anchor"]), 3)
-    except Exception:
-        beat_seconds, beat_anchor_seconds = 0.0, 0.0
-    beat_meta_text = f"／リズム同期（1分間に約{round(60.0 / beat_seconds)}拍）" if beat_seconds else ""
-    beat_panel_html = (
-        _REPLAY_BEAT_PANEL_HTML_V666
-        .replace("__VIDEO_ID__", html.escape(str(video_id), quote=True))
-        .replace("__BPM__", str(round(60.0 / beat_seconds, 3)) if beat_seconds else "0")
-        .replace("__BUILD__", html.escape(str(APP_BUILD))))
+    _handle_replay_beat_bridge_v666(video_id, playback)
+    beat_panel_html = _REPLAY_BEAT_PANEL_HTML_V666.replace("__BUILD__", html.escape(str(APP_BUILD)))
     curation_button_html = ""
     if curation_toggle:
         curation_nonce = int(st.session_state.get("_replay_curation_nonce_v663") or 0)
@@ -28675,7 +28796,7 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
         </div>
         {beat_panel_html}
       </div>
-      <div class="burari-replay-meta">音楽区間：{_format_music_time_v472(start_seconds)}〜{_format_music_time_v472(end_seconds)} ／ 写真 {len(photo_items)}枚 ／ 再生ごとに自動調整（最低2.0秒・声付きは声が終わるまで）／音楽区間は設定どおり{beat_meta_text}</div>
+      <div class="burari-replay-meta">音楽区間：{_format_music_time_v472(start_seconds)}〜{_format_music_time_v472(end_seconds)} ／ 写真 {len(photo_items)}枚 ／ 再生ごとに自動調整（最低2.0秒・声付きは声が終わるまで）／音楽区間は設定どおり<span id="burariBeatMeta"></span></div>
       <div class="burari-replay-player-wrap">
         <div class="burari-replay-player-label">YouTube 音楽</div>
         <div id="burariReplayPlayer"></div>
@@ -28799,8 +28920,37 @@ function burariStartSlideVoiceV469() {{
       const burariStrictEndSeconds = burariEndSeconds;
       const burariMinimumDisplayMs = 2000;
       // v665: beat grid of the song, in seconds of the YouTube video.
-      const burariBeatSecondsV665 = {beat_seconds};
-      const burariBeatAnchorV665 = {beat_anchor_seconds};
+      // v671: the grid can change while the movie plays (taps), and saved values arrive
+      // from the page, so the player's own HTML stays the same when a tempo is saved.
+      let burariBeatSecondsV665 = 0;
+      let burariBeatAnchorV665 = 0;
+      let burariBeatFromTapsV671 = false;
+      const burariBeatVideoIdV671 = {json.dumps(str(video_id))};
+      function burariSetBeatV671(beatSeconds, anchorSeconds, fromTaps = true) {{
+        const beat = Number(beatSeconds), anchor = Number(anchorSeconds);
+        const valid = Number.isFinite(beat) && beat >= 0.25 && beat <= 1.5 && Number.isFinite(anchor);
+        burariBeatSecondsV665 = valid ? beat : 0;
+        burariBeatAnchorV665 = valid ? anchor : 0;
+        if (fromTaps) burariBeatFromTapsV671 = true;
+        const meta = document.getElementById('burariBeatMeta');
+        if (meta) meta.textContent = valid ? `／リズム同期（1分間に約${{Math.round(60 / beat)}}拍）` : '';
+        try {{ if (typeof window.burariBeatPanelRenderV671 === 'function' && !fromTaps) window.burariBeatPanelRenderV671(); }} catch (_) {{}}
+      }}
+      function burariLoadSavedBeatV671() {{
+        if (burariBeatFromTapsV671) return true;
+        let saved = null;
+        try {{ const all = window.parent.__burariBeatsV671; if (!all) return false; saved = all[burariBeatVideoIdV671] || null; }} catch (_) {{ return false; }}
+        const bpm = saved ? Number(saved.bpm) : 0;
+        if (bpm >= 40 && bpm <= 240) {{
+          if (Math.abs(burariBeatSecondsV665 - 60 / bpm) > 1e-9 || burariBeatAnchorV665 !== Number(saved.anchor)) burariSetBeatV671(60 / bpm, Number(saved.anchor), false);
+        }}
+        return true;
+      }}
+      let burariBeatLoadTriesV671 = 0;
+      const burariBeatLoadTimerV671 = setInterval(() => {{
+        burariBeatLoadTriesV671 += 1;
+        if (burariLoadSavedBeatV671() || burariBeatLoadTriesV671 > 40) clearInterval(burariBeatLoadTimerV671);
+      }}, 250);
       // v667: YouTube may report its position only once every few seconds (seen on the
       // Android app). The beat clock therefore runs on the device clock and is only
       // *aligned* to YouTube: every report gives "song time - device time"; the largest
