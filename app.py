@@ -1,3 +1,4 @@
+# v677: Speed: reopening the app reuses the account row read within the last hour for the saved-login check (was one 0.7s database read on every new connection). Any account change made in the app clears it at once.
 # v676: Performance log records itself: every screen redraw notes what triggered it, and a short per-redraw summary is saved in the background (at most every 30s), so a later export includes past sessions without repeating the slow operation.
 # v675: Saving the performance log looked for its download button in the outer page of Streamlit Cloud (the app runs in a frame there), never found it and timed out. It now looks in the page the app itself is in.
 # v674: Speed: the storage inventory (one list request per folder, 200+ in a row) has its own worker pool, so photo-URL signing and replay/tag/home reads no longer queue behind it.
@@ -129,7 +130,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v676"
+APP_BUILD = "v677"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -4288,6 +4289,45 @@ def get_member_account(family_key, member_key):
     return (result.data or [None])[0]
 
 
+# v677: the saved-login check needs one account row on every new connection (0.7s in
+# the log: Tokyo -> US server -> Seoul database). The row is reused for up to an hour
+# in this server process. Every account write in the app clears it first, so a changed
+# phrase or name is never served from here. Only the saved-login check reads it.
+@st.cache_resource(show_spinner=False)
+def _member_restore_cache_v677():
+    return {"lock": threading.RLock(), "rows": {}, "cleared_at": 0.0}
+
+
+def _member_restore_cache_clear_v677():
+    try:
+        cache = _member_restore_cache_v677()
+        with cache["lock"]:
+            cache["rows"].clear()
+            cache["cleared_at"] = time.monotonic()
+    except Exception:
+        pass
+
+
+def _member_account_for_restore_v677(family_key, member_key, max_age=3600.0):
+    key = (str(family_key or "").strip(), str(member_key or "").strip())
+    cache = _member_restore_cache_v677()
+    now = time.monotonic()
+    with cache["lock"]:
+        entry = cache["rows"].get(key)
+        if entry and now - entry[0] <= float(max_age):
+            _perf_log_v457("login:account_reused", duration_ms=0, meta={"age_s": int(now - entry[0])}, force=True)
+            return dict(entry[1])
+    started = time.monotonic()
+    row = get_member_account(*key)          # a failure is raised to the caller, never cached
+    with cache["lock"]:
+        # Not stored when an account write happened meanwhile (or just before).
+        if row and cache["cleared_at"] < started - 5.0:
+            cache["rows"][key] = (time.monotonic(), dict(row))
+            while len(cache["rows"]) > 50:
+                cache["rows"].pop(next(iter(cache["rows"])))
+    return row
+
+
 def list_family_members(family_key=None):
     family_key = str(family_key or current_family_key()).strip()
     result = (
@@ -4328,6 +4368,7 @@ def create_member_account(member_key, display_name, pin, family_key=None):
         "created_at": now_jst().isoformat(),
         "updated_at": now_jst().isoformat(),
     }
+    _member_restore_cache_clear_v677()
     _diag_invoke_v640('execute:create_member_account:L4301', lambda: (supabase_client().table(MEMBER_TABLE).insert(payload).execute()))
     return payload
 
@@ -4338,6 +4379,7 @@ def update_current_member_name(display_name):
         raise ValueError("個人名を入力してください。")
     if len(display_name) > 40:
         raise ValueError("個人名は40文字以内にしてください。")
+    _member_restore_cache_clear_v677()
     (
         _diag_invoke_v640('execute:update_current_member_name:L4312', lambda: (supabase_client()
         .table(MEMBER_TABLE)
@@ -4377,6 +4419,7 @@ def update_current_member_pin(new_pin):
 
     salt = uuid.uuid4().hex
     pin_hash = _family_pin_hash(new_pin, salt)
+    _member_restore_cache_clear_v677()
     (
         _diag_invoke_v640('execute:update_current_member_pin:L4351', lambda: (supabase_client()
         .table(MEMBER_TABLE)
@@ -4411,6 +4454,7 @@ def ensure_default_member_account():
         # before the app could copy FAMILY_PIN. Fill only an empty credential.
         if FAMILY_PIN and not str(existing.get("pin_hash") or "").strip():
             salt = str(existing.get("pin_salt") or "").strip() or uuid.uuid4().hex
+            _member_restore_cache_clear_v677()
             _diag_invoke_v640('execute:ensure_default_member_account:L4384', lambda: (supabase_client().table(MEMBER_TABLE).update(
                 {
                     "pin_salt": salt,
@@ -4433,6 +4477,7 @@ def ensure_default_member_account():
     else:
         salt = ""
         pin_hash = ""
+    _member_restore_cache_clear_v677()
     _diag_invoke_v640('execute:ensure_default_member_account:L4406', lambda: (supabase_client().table(MEMBER_TABLE).insert(
         {
             "family_key": "default",
@@ -5324,7 +5369,7 @@ def require_family_pin():
             family_key, member_key = parts[0], parts[1]
             try:
                 # A transient Supabase outage is NOT evidence of an invalid login.
-                member = get_member_account(family_key, member_key)
+                member = _member_account_for_restore_v677(family_key, member_key)
             except Exception:
                 st.warning("通信が不安定なため、保存済みのログイン状態を確認できません。ログイン情報は保持しています。")
                 if st.button("接続を再確認する", key="login_restore_retry_v565"):
