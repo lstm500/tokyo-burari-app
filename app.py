@@ -1,3 +1,4 @@
+# v657: Photo library shows up to 100 photos per page and adds direct page-jump controls.
 # v654: Single-tap GPS searches, explicit station mode and retryable geocoding.
 # v653: Raise BGM during voice playback from 40 to 55; lower voice RMS target from 0.14 to 0.13.
 # v652: Measure each complete voice clip before replay; fixed per-clip gain, bounded private cache and preparation concurrency.
@@ -109,7 +110,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v656"
+APP_BUILD = "v657"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -47807,6 +47808,33 @@ def render_photo_library_single_v420(photo, photo_number, total_count):
             st.caption(f"文字起こし: {transcript}")
 
 
+def _photo_library_jump_callback_v657(widget_key, page_key, page_count):
+    """Move the photo library to the page picked in a jump control."""
+    try:
+        target = int(st.session_state.get(widget_key)) - 1
+    except (TypeError, ValueError):
+        return  # tapping the current page again clears the pick; stay where we are
+    st.session_state[page_key] = max(0, min(int(page_count) - 1, target))
+
+
+def _render_photo_library_page_jump_v657(page_key, current_page, page_count, slot):
+    """Direct page-jump control; the same state drives the prev/next buttons."""
+    if page_count <= 1:
+        return
+    widget_key = f"all_photo_jump_v657_{slot}"
+    st.session_state[widget_key] = current_page + 1
+    common = {
+        "options": list(range(1, page_count + 1)),
+        "key": widget_key,
+        "on_change": _photo_library_jump_callback_v657,
+        "args": (widget_key, page_key, page_count),
+    }
+    if page_count <= 24 and hasattr(st, "pills"):
+        st.pills("ページを選ぶ", selection_mode="single", **common)
+    else:
+        st.selectbox("ページを選ぶ", format_func=lambda number: f"{number}ページ", **common)
+
+
 def page_photo_library_v418():
     page_top("🖼️ これまで撮った写真")
     render_photo_favorite_notice()
@@ -47895,7 +47923,7 @@ def page_photo_library_v418():
         render_photo_library_single_v420(photos[enlarged_index], enlarged_index + 1, len(photos))
         return
 
-    per_page = 18
+    per_page = 100
     page_count = max(1, math.ceil(len(photos) / per_page))
     page_key = "_all_photo_library_page_v418"
     try:
@@ -47904,6 +47932,7 @@ def page_photo_library_v418():
         current_page = 0
     current_page = max(0, min(current_page, page_count - 1))
     st.session_state[page_key] = current_page
+    _render_photo_library_page_jump_v657(page_key, current_page, page_count, "top")
 
     start = current_page * per_page
     visible = photos[start:start + per_page]
@@ -48058,7 +48087,8 @@ def page_photo_library_v418():
                         st.rerun()
 
     if page_count > 1:
-        st.caption(f"{current_page + 1} / {page_count}ページ　（1ページ最大18枚）")
+        st.caption(f"{current_page + 1} / {page_count}ページ　（1ページ最大{per_page}枚）")
+        _render_photo_library_page_jump_v657(page_key, current_page, page_count, "bottom")
         prev_col, next_col = st.columns(2, gap="small")
         with prev_col:
             if st.button(
