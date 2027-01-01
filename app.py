@@ -1,3 +1,4 @@
+# v667: Rhythm taps no longer reset when YouTube reports its position rarely: the beat clock runs on the device clock, aligned to YouTube.
 # v666: Rhythm can be registered on the finished movie itself: a "リズムを合わせる" panel under 再生 (tap while the movie plays).
 # v665: Rhythm sync. Tap the beat once per song in the music editor; replay photo cuts then land on the beat (after a voice ends, on the next beat).
 # v664: Music/time editor of a tag movie gets a one-tap "この内容でムービーを保存" button (apply + save in one step).
@@ -119,7 +120,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v666"
+APP_BUILD = "v667"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23668,36 +23669,36 @@ export default function(component) {
   const beatSave = root.querySelector('[data-beat="save"]');
   const beatRemove = root.querySelector('[data-beat="remove"]');
   const beats = (data && typeof data.beats === 'object' && data.beats) ? data.beats : {};
-  let previewIframe = null, clockBase = null, taps = [], tapFit = null;
+  let previewIframe = null, taps = [], tapFit = null, lastTapAt = 0;
+  // v667: same clock as the replay player - device clock aligned to YouTube's reports.
+  let clockOffsets = [], lastRawClock = null;
+  const clockOffset = () => { let best = null; for (const sample of clockOffsets) if (best === null || sample.o > best) best = sample.o; return best; };
+  const noteClock = (seconds) => {
+    const at = performance.now(), offset = seconds - at / 1000, current = clockOffset();
+    if (current !== null && Math.abs(offset - current) > 0.5) clockOffsets = [];
+    clockOffsets.push({o: offset, at});
+    while (clockOffsets.length && at - clockOffsets[0].at > 8000) clockOffsets.shift();
+  };
+  const isPlaying = () => { try { return Boolean(player && playerReady && player.getPlayerState && player.getPlayerState() === 1); } catch (_) { return false; } };
   const onPlayerMessage = (event) => {
     if (!previewIframe || event.source !== previewIframe.contentWindow) return;
     let message = event.data;
     if (typeof message === 'string') { try { message = JSON.parse(message); } catch (_) { return; } }
     const seconds = message && message.info && message.info.currentTime;
-    if (typeof seconds === 'number' && Number.isFinite(seconds)) clockBase = {t: seconds, at: performance.now()};
+    if (typeof seconds === 'number' && Number.isFinite(seconds) && isPlaying()) noteClock(seconds);
   };
   window.addEventListener('message', onPlayerMessage);
-  // Fallback when those reports cannot be observed: notice the moment the reported
-  // position changes, which is (almost) the moment YouTube reported it.
-  let lastRawClock = null;
   const clockPoll = setInterval(() => {
+    if (!isPlaying()) { clockOffsets = []; lastRawClock = null; return; }
     const raw = playerNumber('getCurrentTime');
     if (raw === null || raw === lastRawClock) return;
-    lastRawClock = raw;
-    if (!clockBase || performance.now() - clockBase.at > 120) clockBase = {t: raw, at: performance.now()};
+    lastRawClock = raw; noteClock(raw);
   }, 40);
-  const isPlaying = () => { try { return Boolean(player && playerReady && player.getPlayerState && player.getPlayerState() === 1); } catch (_) { return false; } };
-  // YouTube reports its position only a few times per second; between reports we
-  // run the clock forward ourselves so a tap is not rounded to the last report.
   const audioNow = () => {
     const raw = playerNumber('getCurrentTime');
     if (raw === null) return null;
-    if (clockBase && isPlaying()) {
-      const age = (performance.now() - clockBase.at) / 1000;
-      const estimate = clockBase.t + age;
-      if (age >= 0 && age < 1.5 && Math.abs(estimate - raw) < 0.6) return estimate;
-    }
-    return raw;
+    const offset = isPlaying() ? clockOffset() : null;
+    return offset !== null ? performance.now() / 1000 + offset : raw;
   };
   const fitTaps = (allTimes) => {
     const first = fitTapsOnce(allTimes.map((t, i) => [i, t]));
@@ -23739,10 +23740,13 @@ export default function(component) {
   };
   const onBeatTap = (event) => {
     event.preventDefault(); showError();
-    const now = audioNow();
+    const tappedAt = performance.now();
+    let now = audioNow();
     if (now === null || !isPlaying()) { showError('先に「開始から聴く」で曲を再生してください。'); return; }
-    if (taps.length && (now - taps[taps.length - 1] > 2.5 || now <= taps[taps.length - 1])) taps = [];
+    if (taps.length && tappedAt - lastTapAt > 2500) taps = [];
     if (taps.length >= 16 && tapFit && !tapFit.steady) taps = [];
+    if (taps.length && !(now > taps[taps.length - 1] + 0.05)) now = taps[taps.length - 1] + (tappedAt - lastTapAt) / 1000;
+    lastTapAt = tappedAt;
     taps.push(now); if (taps.length > 64) taps = taps.slice(-64);
     tapFit = fitTaps(taps);
     beatTap.classList.add('is-hit'); setTimeout(() => beatTap.classList.remove('is-hit'), 90);
@@ -23806,7 +23810,7 @@ export default function(component) {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; }
     try { if (player && player.destroy) player.destroy(); } catch (_) {}
     player = null; playerReady = false; playerVideoId = ''; stopAt = null;
-    previewIframe = null; clockBase = null; taps = []; tapFit = null;
+    previewIframe = null; clockOffsets = []; lastRawClock = null; taps = []; tapFit = null;
   };
   // Open (or reuse) the player for the URL currently in the field, then seek/play.
   const openPreview = (from, play, until) => {
@@ -28260,7 +28264,7 @@ _REPLAY_BEAT_PANEL_JS_V666 = r"""
   const openButton = document.getElementById('burariBeatOpen'), panel = document.getElementById('burariBeatPanel');
   const state = document.getElementById('burariBeatState'), tap = document.getElementById('burariBeatTap');
   const saveButton = document.getElementById('burariBeatSave'), removeButton = document.getElementById('burariBeatRemove');
-  let taps = [], fit = null, sent = false;
+  let taps = [], fit = null, sent = false, lastTapAt = 0;
   const playing = () => {
     try { return Boolean(burariReplayPlaybackActive && burariPlayer && burariPlayer.getPlayerState && burariPlayer.getPlayerState() === 1 && !burariMusicWindowEnded && !burariMusicSourceEnded); } catch (_) { return false; }
   };
@@ -28319,9 +28323,14 @@ _REPLAY_BEAT_PANEL_JS_V666 = r"""
     event.preventDefault();
     if (sent) return;
     if (!playing()) { taps = []; fit = null; render('先に「▶ 再生」でムービーを再生してください。音楽が流れている間だけタップできます。'); return; }
-    const now = burariBeatClockSecondsV665();
-    if (taps.length && (now - taps[taps.length - 1] > 2.5 || now <= taps[taps.length - 1])) taps = [];
+    // v667: gaps are judged on the device clock; a song clock that did not move
+    // forward is repaired from the device clock instead of discarding the taps.
+    const tappedAt = performance.now();
+    let now = burariBeatClockSecondsV665();
+    if (taps.length && tappedAt - lastTapAt > 2500) taps = [];
     if (taps.length >= 16 && fit && !fit.steady) taps = [];
+    if (taps.length && !(now > taps[taps.length - 1] + 0.05)) now = taps[taps.length - 1] + (tappedAt - lastTapAt) / 1000;
+    lastTapAt = tappedAt;
     taps.push(now); if (taps.length > 64) taps = taps.slice(-64);
     fit = fitAll(taps);
     tap.classList.add('is-hit'); setTimeout(() => tap.classList.remove('is-hit'), 90);
@@ -28746,7 +28755,26 @@ function burariStartSlideVoiceV469() {{
       // v665: beat grid of the song, in seconds of the YouTube video.
       const burariBeatSecondsV665 = {beat_seconds};
       const burariBeatAnchorV665 = {beat_anchor_seconds};
-      let burariBeatClockBaseV665 = null;
+      // v667: YouTube may report its position only once every few seconds (seen on the
+      // Android app). The beat clock therefore runs on the device clock and is only
+      // *aligned* to YouTube: every report gives "song time - device time"; the largest
+      // recent value is the report that arrived with the least delay.
+      let burariBeatOffsetsV667 = [];
+      let burariBeatLastRawV665 = null;
+      function burariBeatOffsetV667() {{
+        let best = null;
+        for (const sample of burariBeatOffsetsV667) if (best === null || sample.o > best) best = sample.o;
+        return best;
+      }}
+      function burariBeatNoteV667(seconds) {{
+        const at = performance.now(), offset = seconds - at / 1000, current = burariBeatOffsetV667();
+        if (current !== null && Math.abs(offset - current) > 0.5) burariBeatOffsetsV667 = [];   // seek / stall
+        burariBeatOffsetsV667.push({{o: offset, at}});
+        while (burariBeatOffsetsV667.length && at - burariBeatOffsetsV667[0].at > 8000) burariBeatOffsetsV667.shift();
+      }}
+      function burariBeatPlayingV667() {{
+        try {{ return Boolean(burariPlayer && burariPlayer.getPlayerState && burariPlayer.getPlayerState() === 1); }} catch (_) {{ return false; }}
+      }}
       window.addEventListener('message', (event) => {{
         let frame = null;
         try {{ frame = burariPlayer && burariPlayer.getIframe ? burariPlayer.getIframe() : null; }} catch (_) {{}}
@@ -28754,28 +28782,20 @@ function burariStartSlideVoiceV469() {{
         let message = event.data;
         if (typeof message === 'string') {{ try {{ message = JSON.parse(message); }} catch (_) {{ return; }} }}
         const seconds = message && message.info && message.info.currentTime;
-        if (typeof seconds === 'number' && Number.isFinite(seconds)) burariBeatClockBaseV665 = {{t: seconds, at: performance.now()}};
+        if (typeof seconds === 'number' && Number.isFinite(seconds) && burariBeatPlayingV667()) burariBeatNoteV667(seconds);
       }});
-      let burariBeatLastRawV665 = null;
       setInterval(() => {{
+        if (!burariBeatPlayingV667()) {{ burariBeatOffsetsV667 = []; burariBeatLastRawV665 = null; return; }}
         let raw = NaN;
-        try {{ raw = Number(burariPlayer && burariPlayer.getCurrentTime ? burariPlayer.getCurrentTime() : NaN); }} catch (_) {{}}
+        try {{ raw = Number(burariPlayer.getCurrentTime()); }} catch (_) {{}}
         if (!Number.isFinite(raw) || raw === burariBeatLastRawV665) return;
         burariBeatLastRawV665 = raw;
-        if (!burariBeatClockBaseV665 || performance.now() - burariBeatClockBaseV665.at > 120) burariBeatClockBaseV665 = {{t: raw, at: performance.now()}};
+        burariBeatNoteV667(raw);
       }}, 40);
-      // YouTube reports its position only a few times per second. Run the clock
-      // forward between reports so a cut is aimed at the beat, not at the last report.
       function burariBeatClockSecondsV665() {{
-        const coarse = burariPlaybackClockSeconds();
-        let playing = false;
-        try {{ playing = Boolean(burariPlayer && burariPlayer.getPlayerState && burariPlayer.getPlayerState() === 1); }} catch (_) {{}}
-        if (burariBeatClockBaseV665 && playing) {{
-          const age = (performance.now() - burariBeatClockBaseV665.at) / 1000;
-          const estimate = burariBeatClockBaseV665.t + age;
-          if (age >= 0 && age < 1.5 && Math.abs(estimate - coarse) < 0.6) return estimate;
-        }}
-        return coarse;
+        const offset = burariBeatPlayingV667() ? burariBeatOffsetV667() : null;
+        if (offset !== null) return performance.now() / 1000 + offset;
+        return burariPlaybackClockSeconds();
       }}
       function burariBeatUsableV665() {{
         return burariBeatSecondsV665 > 0 && !burariMusicWindowEnded && !burariMusicSourceEnded && !burariWaitingForRequestedPosition;
