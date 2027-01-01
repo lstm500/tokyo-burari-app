@@ -1,3 +1,4 @@
+# v678: Speed: a movie whose photos have no saved framing yet read each whole original photo (about 1s each, two at a time) only to learn its width, height and rotation. It now reads the first 256KB of each (six at a time); the result is the same. Also: the run summary takes its page from the start of the run.
 # v677: Speed: reopening the app reuses the account row read within the last hour for the saved-login check (was one 0.7s database read on every new connection). Any account change made in the app clears it at once.
 # v676: Performance log records itself: every screen redraw notes what triggered it, and a short per-redraw summary is saved in the background (at most every 30s), so a later export includes past sessions without repeating the slow operation.
 # v675: Saving the performance log looked for its download button in the outer page of Streamlit Cloud (the app runs in a frame there), never found it and timed out. It now looks in the page the app itself is in.
@@ -130,7 +131,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v677"
+APP_BUILD = "v678"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -5025,7 +5026,8 @@ def _perf_close_run_v676(run_id):
                    if float(r.get("ms") or 0) >= 30 and not str(r.get("phase")).startswith(("script:", "rerun_total"))),
                   key=lambda pair: -pair[1])[:8]
     trigger = next((r.get("meta") or {} for r in picked if r.get("phase") == "run:trigger"), {})
-    return {"run": run_id, "at_ms": int(picked[0].get("at_ms") or 0), "page": str(picked[-1].get("page") or ""),
+    page = next((r.get("page") for r in picked if r.get("phase") == "run:trigger"), picked[0].get("page"))
+    return {"run": run_id, "at_ms": int(picked[0].get("at_ms") or 0), "page": str(page or ""),
             "trigger": str(trigger.get("changed") or ""), "trigger_count": int(trigger.get("count") or 0),
             "before_main_ms": round(value("script:before_main"), 1),
             "script_ms": round(value("script:total_to_ui_generated"), 1),
@@ -26029,6 +26031,62 @@ def _refresh_replay_photo_metadata_v448(photos):
         return rows
 
 
+@st.cache_resource(show_spinner=False)
+def _framing_header_runtime_v678():
+    return {"executor": ThreadPoolExecutor(max_workers=6, thread_name_prefix="burari-frame-head"),
+            "lock": threading.RLock(), "frames": {}}
+
+
+def _replay_photo_framing_fast_v678(storage_path, url, limit=262144):
+    """The same framing as _replay_photo_framing_meta, from the photo's first bytes.
+
+    That function downloads and decodes the whole original, but its result depends only
+    on the photo's width, height and EXIF rotation, which sit at the start of the file.
+    Returns None whenever the start of the file is not enough; the caller then uses
+    the full method, so the outcome never differs.
+    """
+    path = str(storage_path or "").strip()
+    if not path or not str(url or "").startswith(("https://", "http://")):
+        return None
+    runtime = _framing_header_runtime_v678()
+    with runtime["lock"]:
+        cached = runtime["frames"].get(path)
+    if cached:
+        return dict(cached)
+    try:
+        import urllib.request
+        from PIL import Image
+        request = urllib.request.Request(str(url), headers={"Range": "bytes=0-%d" % (int(limit) - 1)})
+        with urllib.request.urlopen(request, timeout=8) as response:
+            head = response.read(int(limit))
+        with Image.open(io.BytesIO(head)) as image:
+            width, height = image.size
+            rotation = int((image.getexif() or {}).get(0x0112) or 1)
+        if rotation in (5, 6, 7, 8):               # stored sideways: shown with sides swapped
+            width, height = height, width
+        if width <= 0 or height <= 0:
+            return None
+        delivered_scale = min(1.0, 1920.0 / float(max(width, height)))
+        frame = {
+            "fit": "cover", "position_x": 50.0, "position_y": 50.0, "use_backdrop": False,
+            "person_count": 0, "primary_person_count": 0,
+            "orientation": "portrait" if height > width else ("landscape" if width > height else "square"),
+            "zoom": 1.0, "focus_x": 50.0, "focus_y": 50.0,
+            "source_ratio": round(float(width) / float(height), 6),
+            "source_width": max(1, int(round(width * delivered_scale))),
+            "source_height": max(1, int(round(height * delivered_scale))),
+        }
+        if height <= width:
+            frame.update({"fit": "smart", "zoom": 1.0, "focus_x": 50.0, "focus_y": 50.0})
+    except Exception:
+        return None
+    with runtime["lock"]:
+        runtime["frames"][path] = dict(frame)
+        while len(runtime["frames"]) > 5000:
+            runtime["frames"].pop(next(iter(runtime["frames"])))
+    return frame
+
+
 def _replay_framing_map_v467(paths, photos=None):
     unique = tuple(dict.fromkeys(str(path or "") for path in paths))
     known = {}
@@ -26038,8 +26096,23 @@ def _replay_framing_map_v467(paths, photos=None):
             known[str(photo.get("storage_path") or "")] = frame
     missing = [path for path in unique if path not in known]
     if missing:
-        values = _framing_executor_v467().map(_replay_photo_framing_meta, missing) if len(missing) > 1 else map(_replay_photo_framing_meta, missing)
-        known.update(zip(missing, values))
+        # v678: first from the start of each file (fast); the full method only for the rest.
+        fast_started = time.perf_counter()
+        try:
+            urls = signed_photo_url_map(tuple(path for path in missing if path), expires_in=1800)
+            jobs = [(path, urls.get(path)) for path in missing if urls.get(path)]
+            frames = _framing_header_runtime_v678()["executor"].map(lambda job: _replay_photo_framing_fast_v678(*job), jobs)
+            for (path, _), frame in zip(jobs, frames):
+                if frame:
+                    known[path] = frame
+        except Exception:
+            pass
+        slow = [path for path in missing if path not in known]
+        _perf_log_v457("replay:framing_missing", started_at=fast_started,
+                       meta={"missing": len(missing), "from_header": len(missing) - len(slow), "full_download": len(slow)}, force=True)
+        if slow:
+            values = _framing_executor_v467().map(_replay_photo_framing_meta, slow) if len(slow) > 1 else map(_replay_photo_framing_meta, slow)
+            known.update(zip(slow, values))
         _queue_framing_rows_v468(photos or [], computed=known, limit=len(missing))
     return {path: known[path] for path in unique}
 
