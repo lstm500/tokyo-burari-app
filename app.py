@@ -1,3 +1,4 @@
+# v683: Rhythm is kept for good: the panel checks that the save really arrived (and sends it again if not), a saved rhythm is picked up whenever the page gets it, two writers can no longer overwrite each other, and a rhythm tapped for 15s+ is not bent to a looked-up tempo that disagrees.
 # v682: Replay plan counts each photo at the time it really takes on the tapped pace (was 2.0s, so 130+ were planned and under 100 shown), and picks photos evenly across the whole period instead of at random.
 # v681: Rhythm: the tapped pace is nudged onto the song - to the nearest whole number of song beats (1, 2, 3, 4, 6, 8 beats or half a beat) when the song tempo is known and the hand is within 12% of it.
 # v680: Rhythm follows the hand: the pace you tap is the pace of the flash and of the photo changes (never doubled). Each photo still gets its minimum time; it changes on the first tapped-pace beat after that.
@@ -135,7 +136,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v682"
+APP_BUILD = "v683"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23758,7 +23759,10 @@ function burariFitBeatTapsV669Core(taps, typical, hintBpm, knownBpm, fold) {
   // the song's beat, or every 2nd / 4th / 8th beat, or twice the beat - whichever the hand did.
   // v681: the hand is only roughly right, so the pace is nudged to the closest of these
   // when it is within 12% of it. Further away, the hand is taken to mean something else.
-  let bestGap = 0.12;
+  // v683: that holds for a short tap, whose tempo is only rough. A tap of 15 seconds or
+  // more has measured the tempo itself; it is moved only when the two agree within 1.5%.
+  const tappedFor = taps[n - 1].p - taps[0].p;
+  let bestGap = tappedFor >= 15 ? 0.015 : 0.12;
   for (const beats of (hintBpm > 0 ? [1, 2, 3, 4, 6, 8, 0.5] : [])) {
     const candidate = hintBpm / beats, gap = Math.abs(Math.log(bpm / candidate));
     if (candidate >= 13 && candidate <= 240 && gap < bestGap) { bestGap = gap; hinted = true; nudged = candidate; }
@@ -24531,6 +24535,11 @@ def _lookup_song_bpm_web_v679(title, author):
 
 def _store_bpm_hint_row_v679(family_key, member_key, video_id, bpm):
     """Background-safe: touches only the tempo map of the song-library row."""
+    with _MUSIC_ROW_LOCK_V683:
+        return _store_bpm_hint_row_unlocked_v683(family_key, member_key, video_id, bpm)
+
+
+def _store_bpm_hint_row_unlocked_v683(family_key, member_key, video_id, bpm):
     client = supabase_client()
     existing = (client.table(MONTHLY_TABLE).select("id,review_json")
                 .eq("family_key", family_key).eq("member_key", member_key)
@@ -24682,7 +24691,17 @@ def get_saved_music_library(force=False):
     return list(items)
 
 
+_MUSIC_ROW_LOCK_V683 = threading.Lock()
+
+
 def _write_saved_music_library(items, beats=None, hints=None):
+    # v683: this row also holds the saved rhythms. The background tempo lookup writes it
+    # too, so the read-change-write is done by one writer at a time.
+    with _MUSIC_ROW_LOCK_V683:
+        return _write_saved_music_library_unlocked_v683(items, beats=beats, hints=hints)
+
+
+def _write_saved_music_library_unlocked_v683(items, beats=None, hints=None):
     normalized = []
     seen = set()
     for raw in list(items or [])[:50]:
@@ -28861,11 +28880,37 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     if (build) build.textContent = (build.dataset.build || '') + (now ? `・${now.beat.toFixed(2)}秒ごと` : '');
     grow();
   };
-  const send = (bpm, anchor) => {
+  const sendOnce = (bpm, anchor) => {
     let submit = null;
     try { submit = window.parent.__burariBeatSubmitV666; } catch (_) {}
     if (typeof submit !== 'function') return false;
     try { submit({video_id: burariBeatVideoIdV671, bpm, anchor}); return true; } catch (_) { return false; }
+  };
+  // v683: a rhythm must stay for good, so a save is not taken on trust. After sending,
+  // the panel looks at what the app has stored; if the value is not there it sends again.
+  let confirmTimer = 0;
+  const storedMatches = (bpm, anchor) => {
+    let saved = null;
+    try { saved = (window.parent.__burariBeatsV671 || {})[burariBeatVideoIdV671] || null; } catch (_) { return false; }
+    if (!bpm) return !saved;
+    return Boolean(saved && Math.abs(Number(saved.bpm) - bpm) < 0.01 && Math.abs(Number(saved.anchor) - anchor) < 0.01);
+  };
+  const confirmStored = (bpm, anchor, attempt) => {
+    if (confirmTimer) clearTimeout(confirmTimer);
+    confirmTimer = setTimeout(() => {
+      confirmTimer = 0;
+      if (storedMatches(bpm, anchor)) {
+        if (bpm) { note = '\u2705 保存を確認しました。この曲は次回からもこのリズムで再生します。'; render(); }
+        return;
+      }
+      if (attempt < 3) { sendOnce(bpm, anchor); confirmStored(bpm, anchor, attempt + 1); return; }
+      note = '保存を確認できませんでした。いまの再生には反映しています。画面を更新してから、もう一度たたいてください。'; render();
+    }, 5000);
+  };
+  const send = (bpm, anchor) => {
+    const sent = sendOnce(bpm, anchor);
+    confirmStored(bpm, anchor, sent ? 0 : 1);
+    return true;
   };
   // Combine this burst of taps with what was known before it. A short burst is enough
   // to place the beat; the tempo comes from the longest evidence available.
@@ -29435,6 +29480,9 @@ function burariStartSlideVoiceV469() {{
         burariBeatLoadTriesV671 += 1;
         if (burariLoadSavedBeatV671() || burariBeatLoadTriesV671 > 40) clearInterval(burariBeatLoadTimerV671);
       }}, 250);
+      // v683: the saved rhythm can reach the page later than this player (slow start, a save
+      // made in another tab). Keep checking quietly; taps made on this page always win.
+      setInterval(() => {{ burariLoadSavedBeatV671(); }}, 3000);
       // v667: YouTube may report its position only once every few seconds (seen on the
       // Android app). The beat clock therefore runs on the device clock and is only
       // *aligned* to YouTube: every report gives "song time - device time"; the largest
