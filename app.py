@@ -1,3 +1,4 @@
+# v666: Rhythm can be registered on the finished movie itself: a "リズムを合わせる" panel under 再生 (tap while the movie plays).
 # v665: Rhythm sync. Tap the beat once per song in the music editor; replay photo cuts then land on the beat (after a voice ends, on the next beat).
 # v664: Music/time editor of a tag movie gets a one-tap "この内容でムービーを保存" button (apply + save in one step).
 # v663: Replay player gets a "厳選モード" button beside 再生/最初から; the MP4 "スマホに保存" block and the big curation box are removed.
@@ -118,7 +119,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v665"
+APP_BUILD = "v666"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -28219,6 +28220,177 @@ def render_replay_download_controls(period_label, playback, photo_items, display
     st.caption("YouTube音声はMP4には含まれません。")
 
 
+# v666: rhythm registration inside the replay player. Plain strings (not f-strings):
+# they are dropped into the player's HTML unchanged.
+_REPLAY_BEAT_PANEL_HTML_V666 = """
+<style>
+  .burari-beat {margin-top:.55rem;}
+  .burari-beat button {border:0;border-radius:999px;font-size:13px;font-weight:750;cursor:pointer;}
+  #burariBeatOpen {width:100%;padding:.6rem .5rem;background:rgba(255,255,255,.14);color:#fff;}
+  #burariBeatOpen.burari-beat-on {background:#14532d;}
+  #burariBeatPanel {margin-top:.5rem;padding:.6rem;border-radius:14px;background:rgba(255,255,255,.1);color:#fff;}
+  #burariBeatPanel[hidden] {display:none;}
+  #burariBeatState {font-size:13px;line-height:1.5;margin-bottom:.5rem;}
+  #burariBeatTap {width:100%;min-height:72px;border-radius:14px !important;background:#fde68a;color:#422006;font-size:15px !important;line-height:1.35;touch-action:manipulation;user-select:none;-webkit-user-select:none;}
+  #burariBeatTap.is-hit {background:#f59e0b;}
+  .burari-beat-actions {display:flex;gap:.4rem;margin-top:.5rem;}
+  .burari-beat-actions button {flex:1;min-width:0;padding:.6rem .4rem;background:#e5edf8;color:#123;white-space:nowrap;}
+  .burari-beat-actions button[hidden] {display:none;}
+  #burariBeatSave {background:#16a34a !important;color:#fff !important;}
+</style>
+<div class="burari-beat" id="burariBeat" data-video-id="__VIDEO_ID__" data-bpm="__BPM__">
+  <button id="burariBeatOpen" type="button"></button>
+  <div id="burariBeatPanel" hidden>
+    <div id="burariBeatState"></div>
+    <button id="burariBeatTap" type="button">&#129345; 曲のリズムに合わせて<br>ここをタップ</button>
+    <div class="burari-beat-actions">
+      <button id="burariBeatSave" type="button" hidden>このリズムを登録</button>
+      <button id="burariBeatRemove" type="button" hidden>登録を消す</button>
+      <button id="burariBeatClose" type="button">とじる</button>
+    </div>
+  </div>
+</div>
+"""
+
+_REPLAY_BEAT_PANEL_JS_V666 = r"""
+(() => {
+  const box = document.getElementById('burariBeat');
+  if (!box) return;
+  const videoId = box.dataset.videoId || '', savedBpm = Number(box.dataset.bpm || 0);
+  const openButton = document.getElementById('burariBeatOpen'), panel = document.getElementById('burariBeatPanel');
+  const state = document.getElementById('burariBeatState'), tap = document.getElementById('burariBeatTap');
+  const saveButton = document.getElementById('burariBeatSave'), removeButton = document.getElementById('burariBeatRemove');
+  let taps = [], fit = null, sent = false;
+  const playing = () => {
+    try { return Boolean(burariReplayPlaybackActive && burariPlayer && burariPlayer.getPlayerState && burariPlayer.getPlayerState() === 1 && !burariMusicWindowEnded && !burariMusicSourceEnded); } catch (_) { return false; }
+  };
+  const fitOnce = (pairs) => {
+    const n = pairs.length; if (n < 4) return null;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const [i, t] of pairs) { sx += i; sy += t; sxx += i * i; sxy += i * t; }
+    const slope = (n * sxy - sx * sy) / (n * sxx - sx * sx), intercept = (sy - slope * sx) / n;
+    if (!(slope > 0.25 && slope < 1.5)) return null;   // 40-240 beats per minute
+    let err = 0; for (const [i, t] of pairs) { const d = t - (intercept + slope * i); err += d * d; }
+    const rms = Math.sqrt(err / n);
+    // Recorded music almost always has a whole-number tempo; taps cannot measure the decimals.
+    let bpm = 60 / slope, anchor = intercept;
+    if (Math.abs(bpm - Math.round(bpm)) < 0.45) {
+      bpm = Math.round(bpm);
+      let sum = 0; for (const [i, t] of pairs) sum += t - (60 / bpm) * i;
+      anchor = sum / n;
+    }
+    return {bpm, anchor: Math.max(0, anchor), rms, rawBeat: slope, rawAnchor: intercept, steady: rms < Math.max(0.05, 0.12 * slope)};
+  };
+  const fitAll = (times) => {
+    const pairs = times.map((t, i) => [i, t]), first = fitOnce(pairs);
+    if (!first || times.length < 8) return first;
+    const kept = pairs.filter(([i, t]) => Math.abs(t - (first.rawAnchor + first.rawBeat * i)) <= Math.max(0.04, 2 * first.rms));
+    return (kept.length >= 8 && kept.length < pairs.length) ? (fitOnce(kept) || first) : first;
+  };
+  const grow = () => {
+    try { const frame = window.frameElement, need = document.documentElement.scrollHeight; if (frame && need > frame.clientHeight) frame.style.height = `${need + 8}px`; } catch (_) {}
+  };
+  const render = (message = '') => {
+    openButton.textContent = savedBpm ? `\u{1F941} リズム同期中（1分間に約${Math.round(savedBpm)}拍）・合わせ直す` : '\u{1F941} リズムを合わせる';
+    openButton.classList.toggle('burari-beat-on', Boolean(savedBpm));
+    openButton.hidden = !panel.hidden;
+    const n = taps.length;
+    let text = savedBpm ? 'ムービーを再生しながらタップし直すと、登録を上書きできます。'
+      : '「▶ 再生」でムービーを流しながら、手拍子のつもりで拍ごとに16回以上タップしてください。写真の切り替えが曲のリズムに合うようになります。';
+    saveButton.hidden = true;
+    if (n > 0 && n < 16) text = `タップ ${n}回（あと${16 - n}回）`;
+    else if (n >= 16 && fit && fit.steady) { text = `1分間に約${Math.round(fit.bpm)}拍です（${n}回）。` + (n < 32 ? '32回まで続けると、曲の最後までずれにくくなります。' : '十分な回数です。'); saveButton.hidden = false; }
+    else if (n >= 16) text = 'タップの間隔がそろっていません。曲に合わせて、もう一度最初からタップしてください。';
+    state.textContent = message || text;
+    removeButton.hidden = !savedBpm || n > 0;
+    grow();
+  };
+  const submit = (bpm, anchor) => {
+    if (sent) return;
+    let send = null;
+    try { send = window.parent.__burariBeatSubmitV666; } catch (_) {}
+    if (typeof send !== 'function') { render('登録の準備ができていません。画面を更新してからお試しください。'); return; }
+    sent = true;
+    render(bpm ? '登録しています…（ムービーは最初に戻ります）' : '登録を消しています…');
+    saveButton.hidden = true; removeButton.hidden = true;
+    try { send({video_id: videoId, bpm, anchor}); } catch (_) { sent = false; render('登録できませんでした。もう一度お試しください。'); }
+  };
+  tap.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    if (sent) return;
+    if (!playing()) { taps = []; fit = null; render('先に「▶ 再生」でムービーを再生してください。音楽が流れている間だけタップできます。'); return; }
+    const now = burariBeatClockSecondsV665();
+    if (taps.length && (now - taps[taps.length - 1] > 2.5 || now <= taps[taps.length - 1])) taps = [];
+    if (taps.length >= 16 && fit && !fit.steady) taps = [];
+    taps.push(now); if (taps.length > 64) taps = taps.slice(-64);
+    fit = fitAll(taps);
+    tap.classList.add('is-hit'); setTimeout(() => tap.classList.remove('is-hit'), 90);
+    render();
+  });
+  openButton.addEventListener('click', () => { panel.hidden = false; render(); });
+  document.getElementById('burariBeatClose').addEventListener('click', () => { panel.hidden = true; taps = []; fit = null; render(); });
+  saveButton.addEventListener('click', () => { if (fit && fit.steady) submit(fit.bpm, fit.anchor); });
+  removeButton.addEventListener('click', () => submit(0, 0));
+  render();
+})();
+"""
+
+_REPLAY_BEAT_BRIDGE_JS_V666 = r"""
+export default function(component) {
+  const {setTriggerValue} = component;
+  // The replay player (an iframe of this page) hands a tapped tempo to this function.
+  const submit = (payload) => {
+    setTriggerValue('beat', {
+      video_id: String(payload?.video_id || ''), bpm: Number(payload?.bpm || 0), anchor: Number(payload?.anchor || 0),
+      token: `${Date.now()}:${Math.random()}`,
+    });
+    return true;
+  };
+  window.__burariBeatSubmitV666 = submit;
+  return () => { if (window.__burariBeatSubmitV666 === submit) delete window.__burariBeatSubmitV666; };
+}
+"""
+
+
+@st.cache_resource(show_spinner=False)
+def _replay_beat_bridge_component_v666():
+    return st.components.v2.component(
+        "burari_replay_beat_bridge_v666",
+        html='<span aria-hidden="true"></span>',
+        css=':host{display:block;height:0;min-height:0;overflow:hidden;}',
+        js=_REPLAY_BEAT_BRIDGE_JS_V666,
+    )
+
+
+def _handle_replay_beat_bridge_v666(video_id):
+    """Receive a tempo tapped on the movie and store it before the player is built."""
+    try:
+        result = _replay_beat_bridge_component_v666()(
+            key="replay_beat_bridge_v666", height=1, width="stretch",
+            data={"video_id": str(video_id or "")}, on_beat_change=lambda: None,
+        )
+    except Exception:
+        return  # the movie itself must keep working without the bridge
+    payload = getattr(result, "beat", None)
+    if not isinstance(payload, dict):
+        return
+    token = str(payload.get("token") or "")
+    if not token or token == st.session_state.get("_replay_beat_bridge_consumed_v666"):
+        return
+    st.session_state["_replay_beat_bridge_consumed_v666"] = token
+    if str(payload.get("video_id") or "") != str(video_id or ""):
+        return
+    try:
+        saved_beat = save_music_beat_v665(video_id, payload.get("bpm"), payload.get("anchor"))
+        if saved_beat:
+            st.toast(f"リズムを登録しました（1分間に約{round(float(saved_beat['bpm']))}拍）。")
+        else:
+            st.toast("リズムの登録を消しました。")
+    except Exception as exc:
+        st.warning("リズムを登録できませんでした。もう一度お試しください。")
+        _perf_log_v457("replay:beat_save_error", duration_ms=0, meta={"error_type": type(exc).__name__}, force=True)
+
+
 def render_monthly_replay_player(period_label, review, playback, photo_items, curated_mode=False, curation_toggle=False):
     photo_items = sorted(
         [_replay_full_photo_meta_v621(item) for item in (photo_items or [])],
@@ -28239,6 +28411,7 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
     # A delayed current voice may finish after BGM, but no unseen photos start then.
     display_ms = max(2000, int(round(duration_seconds * 1000.0 / max(1, len(photo_items)))))
     period_label_escaped = html.escape(str(period_label or "振り返り"))
+    _handle_replay_beat_bridge_v666(video_id)
     # v665: tapped tempo of this song (0 = not registered -> timing exactly as before).
     beat_seconds, beat_anchor_seconds = 0.0, 0.0
     try:
@@ -28249,6 +28422,10 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
     except Exception:
         beat_seconds, beat_anchor_seconds = 0.0, 0.0
     beat_meta_text = f"／リズム同期（1分間に約{round(60.0 / beat_seconds)}拍）" if beat_seconds else ""
+    beat_panel_html = (
+        _REPLAY_BEAT_PANEL_HTML_V666
+        .replace("__VIDEO_ID__", html.escape(str(video_id), quote=True))
+        .replace("__BPM__", str(round(60.0 / beat_seconds, 3)) if beat_seconds else "0"))
     curation_button_html = ""
     if curation_toggle:
         curation_nonce = int(st.session_state.get("_replay_curation_nonce_v663") or 0)
@@ -28441,6 +28618,7 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
           <button id="burariReplayAgain" type="button" disabled>↻ 最初から</button>
           {curation_button_html}
         </div>
+        {beat_panel_html}
       </div>
       <div class="burari-replay-meta">音楽区間：{_format_music_time_v472(start_seconds)}〜{_format_music_time_v472(end_seconds)} ／ 写真 {len(photo_items)}枚 ／ 再生ごとに自動調整（最低2.0秒・声付きは声が終わるまで）／音楽区間は設定どおり{beat_meta_text}</div>
       <div class="burari-replay-player-wrap">
@@ -28570,7 +28748,6 @@ function burariStartSlideVoiceV469() {{
       const burariBeatAnchorV665 = {beat_anchor_seconds};
       let burariBeatClockBaseV665 = null;
       window.addEventListener('message', (event) => {{
-        if (!burariBeatSecondsV665) return;
         let frame = null;
         try {{ frame = burariPlayer && burariPlayer.getIframe ? burariPlayer.getIframe() : null; }} catch (_) {{}}
         if (!frame || event.source !== frame.contentWindow) return;
@@ -28580,7 +28757,7 @@ function burariStartSlideVoiceV469() {{
         if (typeof seconds === 'number' && Number.isFinite(seconds)) burariBeatClockBaseV665 = {{t: seconds, at: performance.now()}};
       }});
       let burariBeatLastRawV665 = null;
-      if (burariBeatSecondsV665) setInterval(() => {{
+      setInterval(() => {{
         let raw = NaN;
         try {{ raw = Number(burariPlayer && burariPlayer.getCurrentTime ? burariPlayer.getCurrentTime() : NaN); }} catch (_) {{}}
         if (!Number.isFinite(raw) || raw === burariBeatLastRawV665) return;
@@ -30276,6 +30453,7 @@ function burariStartSlideVoiceV469() {{
       }});
       burariShowSlide(0);
     </script>
+    <script>{_REPLAY_BEAT_PANEL_JS_V666}</script>
     """
     st.components.v1.html(component_html, height=1180, scrolling=False)
     # v663: the "スマホに保存" (MP4 export) block was removed from the replay screen.
