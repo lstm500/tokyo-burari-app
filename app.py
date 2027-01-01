@@ -1,3 +1,4 @@
+# v669: Rhythm taps are read tolerantly: uneven hand taps, a skipped beat or a double tap no longer block registration.
 # v668: Rhythm panel shows its build number; taps are taken from pointer/touch/mouse/click (deduplicated) and only a 4 s pause restarts the count.
 # v667: Rhythm taps no longer reset when YouTube reports its position rarely: the beat clock runs on the device clock, aligned to YouTube.
 # v666: Rhythm can be registered on the finished movie itself: a "リズムを合わせる" panel under 再生 (tap while the movie plays).
@@ -121,7 +122,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v668"
+APP_BUILD = "v669"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23419,6 +23420,59 @@ def _voice_duration_value_ms_v469(meta):
     return 0
 
 
+# v669: shared tempo reader for hand taps (used by the music editor and the replay player).
+# taps = [{p: device-clock seconds, s: song-clock seconds}]. The tempo is read from the
+# device clock only; the song clock is used just to place the beats inside the song.
+_BEAT_FIT_JS_V669 = r"""
+function burariFitBeatTapsV669(taps) {
+  const n = taps.length;
+  if (n < 8) return null;
+  const median = (values) => { const v = values.slice().sort((a, b) => a - b), m = v.length >> 1; return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2; };
+  const regress = (pairs) => {
+    const m = pairs.length; let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const [i, t] of pairs) { sx += i; sy += t; sxx += i * i; sxy += i * t; }
+    const den = m * sxx - sx * sx; if (!den) return null;
+    const slope = (m * sxy - sx * sy) / den;
+    return {slope, intercept: (sy - slope * sx) / m};
+  };
+  const gaps = []; for (let i = 1; i < n; i += 1) gaps.push(taps[i].p - taps[i - 1].p);
+  const typical = median(gaps);
+  if (!(typical > 0.25 && typical < 1.5)) return null;       // 40-240 beats per minute
+  // Number the taps: a skipped beat advances by two, a double tap is ignored.
+  let pairs = [[0, taps[0].p]], index = 0, last = taps[0].p;
+  for (let i = 1; i < n; i += 1) {
+    const step = Math.round((taps[i].p - last) / typical);
+    if (step < 1) continue;
+    index += step; last = taps[i].p; pairs.push([index, taps[i].p]);
+  }
+  let line = regress(pairs);
+  if (!line || !(line.slope > 0.25 && line.slope < 1.5)) return null;
+  // Keep the taps that sit near the beat; a few early/late ones are normal for a hand.
+  let kept = pairs;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const near = pairs.filter(([i, t]) => Math.abs(t - (line.intercept + line.slope * i)) <= 0.25 * line.slope);
+    if (near.length < 6) break;
+    const next = regress(near); if (!next || !(next.slope > 0.25 && next.slope < 1.5)) break;
+    kept = near; line = next;
+  }
+  let err = 0; for (const [i, t] of kept) { const d = t - (line.intercept + line.slope * i); err += d * d; }
+  const rms = Math.sqrt(err / kept.length);
+  const steady = kept.length >= Math.max(8, Math.ceil(pairs.length * 0.7)) && rms < 0.13 * line.slope;
+  // Recorded music almost always has a whole-number tempo; taps cannot measure decimals,
+  // and a tiny tempo error drifts off the beat over a long song.
+  let bpm = 60 / line.slope, anchor = line.intercept;
+  if (Math.abs(bpm - Math.round(bpm)) < 0.45) {
+    bpm = Math.round(bpm);
+    let sum = 0; for (const [i, t] of kept) sum += t - (60 / bpm) * i;
+    anchor = sum / kept.length;
+  }
+  const offset = median(taps.map(tap => tap.s - tap.p));     // device clock -> song clock
+  let songAnchor = anchor + offset; const beat = 60 / bpm;
+  if (songAnchor < 0) songAnchor += Math.ceil(-songAnchor / beat) * beat;
+  return {bpm, anchor: songAnchor, steady, used: kept.length};
+}
+"""
+
 _MUSIC_EDITOR_HTML_V469 = """
 <div class="music-editor-469">
   <div class="music-url-block">
@@ -23701,41 +23755,17 @@ export default function(component) {
     const offset = isPlaying() ? clockOffset() : null;
     return offset !== null ? performance.now() / 1000 + offset : raw;
   };
-  const fitTaps = (allTimes) => {
-    const first = fitTapsOnce(allTimes.map((t, i) => [i, t]));
-    if (!first || allTimes.length < 8) return first;
-    // One late or early tap should not bend the tempo: refit without clear outliers.
-    const kept = allTimes.map((t, i) => [i, t]).filter(([i, t]) => Math.abs(t - (first.rawAnchor + first.rawBeat * i)) <= Math.max(0.04, 2 * first.rms));
-    return (kept.length >= 8 && kept.length < allTimes.length) ? (fitTapsOnce(kept) || first) : first;
-  };
-  const fitTapsOnce = (pairs) => {
-    const times = pairs.map(pair => pair[1]), index = pairs.map(pair => pair[0]);
-    const n = times.length; if (n < 4) return null;
-    let sx = 0, sy = 0, sxx = 0, sxy = 0;
-    times.forEach((t, j) => { const i = index[j]; sx += i; sy += t; sxx += i * i; sxy += i * t; });
-    const slope = (n * sxy - sx * sy) / (n * sxx - sx * sx), intercept = (sy - slope * sx) / n;
-    if (!(slope > 0.25 && slope < 1.5)) return null;   // 40-240 beats per minute
-    let err = 0; times.forEach((t, j) => { const d = t - (intercept + slope * index[j]); err += d * d; });
-    const rms = Math.sqrt(err / n);
-    // Recorded music almost always has a whole-number tempo; a few taps cannot measure
-    // the decimals, and a tiny tempo error drifts off the beat over a long song.
-    let bpm = 60 / slope, anchor = intercept;
-    if (Math.abs(bpm - Math.round(bpm)) < 0.45) {
-      bpm = Math.round(bpm);
-      const beat = 60 / bpm; let sum = 0; times.forEach((t, j) => { sum += t - beat * index[j]; });
-      anchor = sum / n;
-    }
-    return {bpm, anchor: Math.max(0, anchor), rms, rawBeat: slope, rawAnchor: intercept, steady: rms < Math.max(0.05, 0.12 * slope)};
-  };
   const renderBeat = () => {
     const videoId = parseVideoId(url.value), saved = beats[videoId];
     const n = taps.length;
     let text = saved ? `\u2705 リズム登録済み（1分間に約${Math.round(saved.bpm)}拍）。写真が拍に合わせて切り替わります。`
-      : '曲を再生して、手拍子のつもりで拍ごとに16回以上タップすると、写真の切り替えが曲のリズムに合います。';
+      : '曲を再生して、手拍子のつもりで15秒ほどタップし続けると、写真の切り替えが曲のリズムに合います。';
     beatSave.hidden = true;
-    if (n > 0 && n < 16) text = `タップ ${n}回（あと${16 - n}回）`;
-    else if (n >= 16 && tapFit && tapFit.steady) { text = `1分間に約${Math.round(tapFit.bpm)}拍です（${n}回）。` + (n < 32 ? '32回まで続けると、曲の最後までずれにくくなります。' : '十分な回数です。'); beatSave.hidden = false; }
-    else if (n >= 16) text = 'タップの間隔がそろっていません。曲に合わせて、もう一度最初からタップしてください。';
+    // v669: what matters for an exact tempo is how long the tapping lasts (15 seconds).
+    const span = n > 1 ? taps[n - 1].p - taps[0].p : 0, enough = span >= 15 && n >= 12;
+    if (n > 0 && !enough) text = `タップ ${n}回。そのまま続けてください（あと約${Math.max(1, Math.ceil(15 - span))}秒）`;
+    else if (enough && tapFit && tapFit.steady) { text = `読み取れました：1分間に約${Math.round(tapFit.bpm)}拍。「このリズムを登録」を押してください。`; beatSave.hidden = false; }
+    else if (enough) text = `まだリズムを読み取れていません（${n}回）。止めずに、曲に合わせてタップを続けてください。`;
     beatState.textContent = text;
     beatRemove.hidden = !saved || n > 0;
   };
@@ -23744,12 +23774,10 @@ export default function(component) {
     const tappedAt = performance.now();
     let now = audioNow();
     if (now === null || !isPlaying()) { showError('先に「開始から聴く」で曲を再生してください。'); return; }
-    if (taps.length && tappedAt - lastTapAt > 2500) taps = [];
-    if (taps.length >= 16 && tapFit && !tapFit.steady) taps = [];
-    if (taps.length && !(now > taps[taps.length - 1] + 0.05)) now = taps[taps.length - 1] + (tappedAt - lastTapAt) / 1000;
+    if (taps.length && tappedAt - lastTapAt > 4000) taps = [];
     lastTapAt = tappedAt;
-    taps.push(now); if (taps.length > 64) taps = taps.slice(-64);
-    tapFit = fitTaps(taps);
+    taps.push({p: tappedAt / 1000, s: now}); if (taps.length > 80) taps = taps.slice(-80);
+    try { tapFit = burariFitBeatTapsV669(taps); } catch (_) { tapFit = null; }
     beatTap.classList.add('is-hit'); setTimeout(() => beatTap.classList.remove('is-hit'), 90);
     renderBeat();
   };
@@ -23880,6 +23908,9 @@ export default function(component) {
   return ()=>{disposed=true;clearInterval(clockPoll);window.removeEventListener('message',onPlayerMessage);beatTap.removeEventListener('pointerdown',onBeatTap);root.removeEventListener('click',onBeatClick,true);destroyPlayer();saveDraft();root.removeEventListener('click',onPreviewClick,true);root.removeEventListener('click',onClick);url.removeEventListener('input',onInput);pad.removeEventListener('keydown',onKey);};
 }
 """
+
+
+_MUSIC_EDITOR_JS_V469 = _BEAT_FIT_JS_V669 + _MUSIC_EDITOR_JS_V469
 
 
 class YouTubeSearchError_v661(Exception):
@@ -28258,7 +28289,7 @@ _REPLAY_BEAT_PANEL_HTML_V666 = """
 </div>
 """
 
-_REPLAY_BEAT_PANEL_JS_V666 = r"""
+_REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
 (() => {
   const box = document.getElementById('burariBeat');
   if (!box) return;
@@ -28270,29 +28301,6 @@ _REPLAY_BEAT_PANEL_JS_V666 = r"""
   const playing = () => {
     try { return Boolean(burariReplayPlaybackActive && burariPlayer && burariPlayer.getPlayerState && burariPlayer.getPlayerState() === 1 && !burariMusicWindowEnded && !burariMusicSourceEnded); } catch (_) { return false; }
   };
-  const fitOnce = (pairs) => {
-    const n = pairs.length; if (n < 4) return null;
-    let sx = 0, sy = 0, sxx = 0, sxy = 0;
-    for (const [i, t] of pairs) { sx += i; sy += t; sxx += i * i; sxy += i * t; }
-    const slope = (n * sxy - sx * sy) / (n * sxx - sx * sx), intercept = (sy - slope * sx) / n;
-    if (!(slope > 0.25 && slope < 1.5)) return null;   // 40-240 beats per minute
-    let err = 0; for (const [i, t] of pairs) { const d = t - (intercept + slope * i); err += d * d; }
-    const rms = Math.sqrt(err / n);
-    // Recorded music almost always has a whole-number tempo; taps cannot measure the decimals.
-    let bpm = 60 / slope, anchor = intercept;
-    if (Math.abs(bpm - Math.round(bpm)) < 0.45) {
-      bpm = Math.round(bpm);
-      let sum = 0; for (const [i, t] of pairs) sum += t - (60 / bpm) * i;
-      anchor = sum / n;
-    }
-    return {bpm, anchor: Math.max(0, anchor), rms, rawBeat: slope, rawAnchor: intercept, steady: rms < Math.max(0.05, 0.12 * slope)};
-  };
-  const fitAll = (times) => {
-    const pairs = times.map((t, i) => [i, t]), first = fitOnce(pairs);
-    if (!first || times.length < 8) return first;
-    const kept = pairs.filter(([i, t]) => Math.abs(t - (first.rawAnchor + first.rawBeat * i)) <= Math.max(0.04, 2 * first.rms));
-    return (kept.length >= 8 && kept.length < pairs.length) ? (fitOnce(kept) || first) : first;
-  };
   const grow = () => {
     try { const frame = window.frameElement, need = document.documentElement.scrollHeight; if (frame && need > frame.clientHeight) frame.style.height = `${need + 8}px`; } catch (_) {}
   };
@@ -28302,11 +28310,13 @@ _REPLAY_BEAT_PANEL_JS_V666 = r"""
     openButton.hidden = !panel.hidden;
     const n = taps.length;
     let text = savedBpm ? 'ムービーを再生しながらタップし直すと、登録を上書きできます。'
-      : '「▶ 再生」でムービーを流しながら、手拍子のつもりで拍ごとに16回以上タップしてください。写真の切り替えが曲のリズムに合うようになります。';
+      : '「▶ 再生」でムービーを流しながら、手拍子のつもりで15秒ほどタップし続けてください。多少ずれても大丈夫です。写真の切り替えが曲のリズムに合うようになります。';
     saveButton.hidden = true;
-    if (n > 0 && n < 16) text = `タップ ${n}回（あと${16 - n}回）`;
-    else if (n >= 16 && fit && fit.steady) { text = `1分間に約${Math.round(fit.bpm)}拍です（${n}回）。` + (n < 32 ? '32回まで続けると、曲の最後までずれにくくなります。' : '十分な回数です。'); saveButton.hidden = false; }
-    else if (n >= 16) text = 'タップの間隔がそろっていません。曲に合わせて、もう一度最初からタップしてください。';
+    // v669: what matters for an exact tempo is how long the tapping lasts (15 seconds).
+    const span = n > 1 ? taps[n - 1].p - taps[0].p : 0, enough = span >= 15 && n >= 12;
+    if (n > 0 && !enough) text = `タップ ${n}回。そのまま続けてください（あと約${Math.max(1, Math.ceil(15 - span))}秒）`;
+    else if (enough && fit && fit.steady) { text = `読み取れました：1分間に約${Math.round(fit.bpm)}拍。「このリズムを登録」を押してください。`; saveButton.hidden = false; }
+    else if (enough) text = `まだリズムを読み取れていません（${n}回）。止めずに、曲に合わせてタップを続けてください。`;
     state.textContent = message || text;
     removeButton.hidden = !savedBpm || n > 0;
     grow();
@@ -28338,13 +28348,11 @@ _REPLAY_BEAT_PANEL_JS_V666 = r"""
     // v667: gaps are judged on the device clock; a song clock that did not move
     // forward is repaired from the device clock instead of discarding the taps.
     const tappedAt = performance.now();
-    let now = burariBeatClockSecondsV665();
+    const now = burariBeatClockSecondsV665();
     if (taps.length && tappedAt - lastTapAt > 4000) taps = [];
-    if (taps.length >= 16 && fit && !fit.steady) taps = [];
-    if (taps.length && !(now > taps[taps.length - 1] + 0.05)) now = taps[taps.length - 1] + (tappedAt - lastTapAt) / 1000;
     lastTapAt = tappedAt;
-    taps.push(now); if (taps.length > 64) taps = taps.slice(-64);
-    try { fit = fitAll(taps); } catch (_) { fit = null; }
+    taps.push({p: tappedAt / 1000, s: now}); if (taps.length > 80) taps = taps.slice(-80);
+    try { fit = burariFitBeatTapsV669(taps); } catch (_) { fit = null; }
     tap.classList.add('is-hit'); setTimeout(() => tap.classList.remove('is-hit'), 90);
     render();
   };
