@@ -1,3 +1,4 @@
+# v681: Rhythm: the tapped pace is nudged onto the song - to the nearest whole number of song beats (1, 2, 3, 4, 6, 8 beats or half a beat) when the song tempo is known and the hand is within 12% of it.
 # v680: Rhythm follows the hand: the pace you tap is the pace of the flash and of the photo changes (never doubled). Each photo still gets its minimum time; it changes on the first tapped-pace beat after that.
 # v679: Rhythm: the song tempo is looked up on the web in the background and used at once (photos and the flashing button follow it with no taps); taps only place the beat. Slow taps (every 2 beats) are read. The panel says what to do and shows progress. AI tags 赤ちゃん/乳児/幼児 are merged into 子ども.
 # v678: Speed: a movie whose photos have no saved framing yet read each whole original photo (about 1s each, two at a time) only to learn its width, height and rotation. It now reads the first 256KB of each (six at a time); the result is the same. Also: the run summary takes its page from the start of the run.
@@ -133,7 +134,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v680"
+APP_BUILD = "v681"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23749,14 +23750,19 @@ function burariFitBeatTapsV669Core(taps, typical, hintBpm, knownBpm, fold) {
   const steady = kept.length >= Math.max(8, Math.ceil(pairs.length * 0.7)) && rms < 0.13 * line.slope;
   // Recorded music almost always has a whole-number tempo; taps cannot measure decimals,
   // and a tiny tempo error drifts off the beat over a long song.
-  let bpm = 60 / line.slope, anchor = line.intercept, hinted = false, known = false;
+  let bpm = 60 / line.slope, anchor = line.intercept, hinted = false, known = false, nudged = 0;
   // v671: when the song's published tempo (or its half/double) agrees with the taps,
   // use it: it is exact, while a handful of taps is only approximate.
   // The published tempo makes the hand's pace exact without changing it: the pace is
   // the song's beat, or every 2nd / 4th / 8th beat, or twice the beat - whichever the hand did.
-  for (const candidate of (hintBpm > 0 ? [hintBpm, hintBpm / 2, hintBpm / 4, hintBpm / 8, hintBpm * 2] : [])) {
-    if (candidate >= 13 && candidate <= 240 && Math.abs(bpm / candidate - 1) < 0.05) { bpm = candidate; hinted = true; break; }
+  // v681: the hand is only roughly right, so the pace is nudged to the closest of these
+  // when it is within 12% of it. Further away, the hand is taken to mean something else.
+  let bestGap = 0.12;
+  for (const beats of (hintBpm > 0 ? [1, 2, 3, 4, 6, 8, 0.5] : [])) {
+    const candidate = hintBpm / beats, gap = Math.abs(Math.log(bpm / candidate));
+    if (candidate >= 13 && candidate <= 240 && gap < bestGap) { bestGap = gap; hinted = true; nudged = candidate; }
   }
+  if (hinted) bpm = nudged;
   // A tempo already in use for this song: with it, a short burst only has to find the position.
   if (!hinted && knownBpm >= 13 && knownBpm <= 240 && Math.abs(bpm / knownBpm - 1) < 0.05) { bpm = knownBpm; known = true; }
   // Recorded music has a whole-number tempo; a slow hand taps every 2nd/4th beat of it.
