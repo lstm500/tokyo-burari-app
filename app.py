@@ -1,3 +1,4 @@
+# v662: The YouTube song search is folded by default; a button shows/hides it, and it closes after a song is picked.
 # v661: Search YouTube by song or artist name inside the music settings (YouTube Data API; needs YOUTUBE_API_KEY).
 # v660: AI-tag review picks tags with tap-only chips (no on-screen keyboard); less-used tags sit in a fold-out.
 # v659: Music editor gains an in-panel YouTube preview: listen, mark start/end from the current position, audition the chosen range.
@@ -114,7 +115,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v661"
+APP_BUILD = "v662"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23836,10 +23837,23 @@ def search_youtube_music_v661(query, max_results=8):
     return items
 
 
+def _music_search_toggle_v662(open_key):
+    st.session_state[open_key] = not bool(st.session_state.get(open_key))
+
+
 def _render_music_search_v661(scope):
     """Search box + result list. Returns the picked result (dict) on the run it is tapped."""
     suffix = hashlib.sha256(f"{current_family_key()}|{current_member_key()}|{scope}".encode("utf-8")).hexdigest()[:16]
     results_key = f"_music_search_results_v661_{suffix}"
+    # v662: hidden until asked for, so the music settings stay short.
+    open_key = f"_music_search_open_v662_{suffix}"
+    is_open = bool(st.session_state.get(open_key))
+    st.button(
+        "▲ 曲の検索をとじる" if is_open else "🔍 曲名やアーティスト名でさがす",
+        key=f"music_search_toggle_v662_{suffix}", use_container_width=True,
+        on_click=_music_search_toggle_v662, args=(open_key,))
+    if not is_open:
+        return None
     with st.form(key=f"music_search_form_v661_{suffix}", clear_on_submit=False, border=False):
         query = st.text_input(
             "曲名やアーティスト名でさがす", key=f"music_search_query_v661_{suffix}",
@@ -23886,6 +23900,7 @@ def _render_music_search_v661(scope):
                 picked = dict(item)
     if picked:
         st.session_state.pop(results_key, None)
+        st.session_state[open_key] = False
     return picked
 
 
