@@ -1,3 +1,4 @@
+# v659: Music editor gains an in-panel YouTube preview: listen, mark start/end from the current position, audition the chosen range.
 # v658: Photo library can be sorted newest-first or oldest-first (list and enlarged modes).
 # v657: Photo library shows up to 100 photos per page and adds direct page-jump controls.
 # v654: Single-tap GPS searches, explicit station mode and retryable geocoding.
@@ -111,7 +112,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v658"
+APP_BUILD = "v659"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23370,6 +23371,23 @@ _MUSIC_EDITOR_HTML_V469 = """
     <label class="music-label" for="music-url-469">YouTube URL</label>
     <input id="music-url-469" class="music-url" type="url" inputmode="url" autocomplete="off" placeholder="https://www.youtube.com/watch?v=...">
   </div>
+  <div class="music-preview">
+    <button type="button" data-preview="load" class="music-preview-load">▶ この曲を聴きながら決める</button>
+    <div class="music-preview-body" hidden>
+      <div class="music-preview-frame"></div>
+      <div class="music-preview-now"></div>
+      <div class="music-preview-mark">
+        <button type="button" data-preview="mark-start">いまの位置を<br><strong>開始</strong>にする</button>
+        <button type="button" data-preview="mark-end">いまの位置を<br><strong>終了</strong>にする</button>
+      </div>
+      <div class="music-preview-play">
+        <button type="button" data-preview="play-range">▶ 開始から<br>聴く</button>
+        <button type="button" data-preview="play-tail">▶ 終了の<br>5秒前から</button>
+        <button type="button" data-preview="stop">■ 止める</button>
+      </div>
+      <div class="music-preview-hint">動画の再生バーで聴きたい位置へ動かせます。「開始から聴く」は終了の位置で自動的に止まります。</div>
+    </div>
+  </div>
   <div class="music-times">
     <div><span class="music-label">\u958b\u59cb</span><div class="music-time-control">
       <button type="button" data-step="start:-1" aria-label="\u958b\u59cb\u30921\u79d2\u6e1b\u3089\u3059">&#8722;</button>
@@ -23437,6 +23455,16 @@ _MUSIC_EDITOR_CSS_V469 = """
 .music-helper-actions {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:8px;}
 .music-helper-actions button {font-size:12px;line-height:1.4;padding:8px 4px;}
 .music-error {font-size:13px;color:#b91c1c;margin:8px 0;}
+.music-preview {margin:0 0 16px;}
+.music-preview-load {width:100%;font-weight:700;border-color:#7da9df !important;background:rgba(59,130,246,.08) !important;}
+.music-preview-frame {width:100%;border-radius:12px;overflow:hidden;background:#0f172a;min-height:200px;}
+.music-preview-frame iframe {display:block;width:100%;height:200px;border:0;}
+.music-preview-now {margin:8px 0;font-size:15px;font-weight:700;font-variant-numeric:tabular-nums;text-align:center;}
+.music-preview-mark {display:grid;grid-template-columns:1fr 1fr;gap:8px;}
+.music-preview-mark button {font-size:13px;line-height:1.35;border-color:#7da9df;background:rgba(59,130,246,.08);}
+.music-preview-play {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:8px;}
+.music-preview-play button {font-size:12px;line-height:1.35;padding:8px 4px;}
+.music-preview-hint {margin-top:8px;font-size:12px;line-height:1.5;opacity:.75;}
 @media(max-width:380px){.music-times{gap:8px;}.music-time-control{grid-template-columns:30px minmax(0,1fr) 30px;gap:3px;}.music-time-value{font-size:15px !important;}}
 """
 
@@ -23538,16 +23566,148 @@ export default function(component) {
     if(/^\d$/.test(key))action=key;else if(key==='Backspace')action='back';else if(key==='Delete')action='clear';else if(key==='Enter')action='ok';else if(key==='Escape')action='cancel';
     if(action){event.preventDefault();showError();pressPad(action);}
   };
+  // v659: in-panel preview. The draft (start/end) stays the single source of truth;
+  // the player only reads it and, on request, writes the current position into it.
+  const nativeToken = String(data?.native_bridge_token || '');
+  const previewBody = root.querySelector('.music-preview-body');
+  const previewLoad = root.querySelector('.music-preview-load');
+  const previewFrame = root.querySelector('.music-preview-frame');
+  const previewNow = root.querySelector('.music-preview-now');
+  const previewKey = draftKey + ':preview-v659';
+  let player = null, playerReady = false, playerVideoId = '', pollTimer = 0, stopAt = null, pending = null, disposed = false;
+  // The host element survives Streamlit reruns: always start from the closed state.
+  previewBody.hidden = true; previewLoad.hidden = false; previewFrame.replaceChildren(); previewNow.textContent = '';
+  const parseVideoId = (value) => {
+    const text = String(value || '').trim();
+    if (/^[A-Za-z0-9_-]{11}$/.test(text)) return text;
+    let parsed = null;
+    try { parsed = new URL(text); } catch (_) { return ''; }
+    const host = parsed.hostname.toLowerCase(), path = parsed.pathname;
+    let id = '';
+    if (host.includes('youtu.be')) id = path.replace(/^\/+/, '').split('/')[0];
+    else if (host.includes('youtube.com') || host.includes('youtube-nocookie.com')) {
+      if (path === '/watch') id = parsed.searchParams.get('v') || '';
+      else { const m = path.match(/^\/(?:embed|shorts|live)\/([^/]+)/); if (m) id = m[1]; }
+    }
+    id = id.replace(/[^A-Za-z0-9_-]/g, '');
+    return id.length >= 8 && id.length <= 15 ? id : '';
+  };
+  const requestAudioFocus = () => {
+    try { if (nativeToken && window.BurariAudio && typeof window.BurariAudio.requestFocus === 'function') window.BurariAudio.requestFocus(nativeToken); } catch (_) {}
+  };
+  const playerNumber = (method) => {
+    try { const value = Number(player && playerReady && player[method] ? player[method]() : NaN); return Number.isFinite(value) ? value : null; } catch (_) { return null; }
+  };
+  const renderNow = () => {
+    if (disposed) return;
+    const now = playerNumber('getCurrentTime'), total = playerNumber('getDuration');
+    if (now === null) { previewNow.textContent = '曲を読み込んでいます…'; return; }
+    previewNow.textContent = `いまの位置 ${timeLabel(now)}` + (total ? ` ／ 曲の長さ ${timeLabel(total)}` : '');
+    if (stopAt !== null && now >= stopAt) { stopAt = null; try { player.pauseVideo(); } catch (_) {} }
+  };
+  const loadApi = () => new Promise((resolve, reject) => {
+    if (window.YT && window.YT.Player) { resolve(window.YT); return; }
+    const waiters = window.__burariYtWaiters659 || (window.__burariYtWaiters659 = []);
+    waiters.push(resolve);
+    if (!window.__burariYtLoading659) {
+      window.__burariYtLoading659 = true;
+      const previous = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => {
+        try { if (typeof previous === 'function') previous(); } catch (_) {}
+        for (const done of window.__burariYtWaiters659.splice(0)) done(window.YT);
+      };
+      const script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.onerror = () => { window.__burariYtLoading659 = false; reject(new Error('load')); };
+      document.head.appendChild(script);
+    }
+    setTimeout(() => reject(new Error('timeout')), 15000);
+  });
+  const runPending = () => {
+    if (!pending || !player || !playerReady) return;
+    const job = pending; pending = null;
+    try {
+      stopAt = job.stopAt;
+      player.seekTo(job.from, true);
+      if (job.play) { requestAudioFocus(); player.playVideo(); }
+    } catch (_) {}
+  };
+  const destroyPlayer = () => {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; }
+    try { if (player && player.destroy) player.destroy(); } catch (_) {}
+    player = null; playerReady = false; playerVideoId = ''; stopAt = null;
+  };
+  // Open (or reuse) the player for the URL currently in the field, then seek/play.
+  const openPreview = (from, play, until) => {
+    const videoId = parseVideoId(url.value);
+    if (!videoId) { showError('先に有効なYouTube URLを入力してください。'); return; }
+    previewBody.hidden = false; previewLoad.hidden = true;
+    try { sessionStorage.setItem(previewKey, videoId); } catch (_) {}
+    pending = {from: integer(from), play: Boolean(play), stopAt: until};
+    if (player && playerVideoId === videoId) { runPending(); return; }
+    destroyPlayer();
+    playerVideoId = videoId;
+    previewNow.textContent = '曲を読み込んでいます…';
+    // Build the iframe ourselves and hand it to the API: this also works when the
+    // component is mounted inside a shadow root, where id lookups cannot see it.
+    const frame = document.createElement('iframe');
+    const query = new URLSearchParams({enablejsapi: '1', controls: '1', rel: '0', playsinline: '1', modestbranding: '1', start: String(integer(from))});
+    try { if (/^https?:/.test(window.location.origin)) query.set('origin', window.location.origin); } catch (_) {}
+    frame.src = `https://www.youtube.com/embed/${videoId}?${query.toString()}`;
+    frame.title = 'YouTube音楽の試聴';
+    frame.allow = 'autoplay; encrypted-media; picture-in-picture';
+    frame.setAttribute('playsinline', '');
+    previewFrame.replaceChildren(frame);
+    loadApi().then((YT) => {
+      if (disposed || playerVideoId !== videoId) return;
+      player = new YT.Player(frame, {
+        events: {
+          onReady: () => { if (disposed) return; playerReady = true; pollTimer = setInterval(renderNow, 250); renderNow(); runPending(); },
+          onError: () => { showError('この動画はアプリ内で再生できません。別のYouTube URLをお試しください。'); previewNow.textContent = ''; },
+        },
+      });
+    }).catch(() => {
+      if (disposed) return;
+      playerVideoId = '';
+      showError('YouTubeを読み込めませんでした。通信状況を確認して、もう一度お試しください。');
+      previewBody.hidden = true; previewLoad.hidden = false;
+    });
+  };
+  const rangeEnd = () => (draft.end > draft.start ? draft.end : null);
+  const onPreview = (name) => {
+    if (!commitPad()) return;
+    if (name === 'load' || name === 'play-range') { openPreview(draft.start, true, rangeEnd()); return; }
+    if (name === 'play-tail') { const end = rangeEnd(); openPreview(end === null ? draft.start : Math.max(draft.start, end - 5), true, end); return; }
+    if (name === 'stop') { stopAt = null; pending = null; try { if (player && playerReady) player.pauseVideo(); } catch (_) {} return; }
+    const now = playerNumber('getCurrentTime');
+    if (now === null) { showError('先に「開始から聴く」で曲を再生してください。'); return; }
+    if (name === 'mark-start') draft.start = integer(Math.floor(now));
+    else if (name === 'mark-end') draft.end = integer(Math.ceil(now), 1);
+    stopAt = null; saveDraft(); render();
+  };
+  const onPreviewClick = (event) => {
+    const button = event.target.closest('button[data-preview]');
+    if (!button || !root.contains(button)) return;
+    event.preventDefault(); event.stopPropagation(); showError();
+    onPreview(button.dataset.preview);
+  };
+  root.addEventListener('click', onPreviewClick, true);
+  // After an action rerun (for example the AI time suggestion), bring the same
+  // song back without autoplay so the listener keeps their place in the workflow.
+  try {
+    const remembered = sessionStorage.getItem(previewKey) || '';
+    if (remembered && remembered === parseVideoId(url.value)) openPreview(draft.start, false, null);
+  } catch (_) {}
   root.addEventListener('click',onClick);url.addEventListener('input',onInput);pad.addEventListener('keydown',onKey);
   render();
-  return ()=>{saveDraft();root.removeEventListener('click',onClick);url.removeEventListener('input',onInput);pad.removeEventListener('keydown',onKey);};
+  return ()=>{disposed=true;destroyPlayer();saveDraft();root.removeEventListener('click',onPreviewClick,true);root.removeEventListener('click',onClick);url.removeEventListener('input',onInput);pad.removeEventListener('keydown',onKey);};
 }
 """
 
 
 @st.cache_resource(show_spinner=False)
 def _music_editor_component_v469():
-    return st.components.v2.component("burari_music_editor_v473", html=_MUSIC_EDITOR_HTML_V469,
+    return st.components.v2.component("burari_music_editor_v659", html=_MUSIC_EDITOR_HTML_V469,
         css=_MUSIC_EDITOR_CSS_V469, js=_perf_instrument_js_v466(_MUSIC_EDITOR_JS_V469))
 
 
@@ -23557,7 +23717,8 @@ def _render_music_editor_v469(month_key, youtube_url, start_seconds, end_seconds
     result = _music_editor_component_v469()(
         data={"scope": scope, "mode": mode, "youtube_url": str(youtube_url or ""),
               "start_seconds": max(0, int(start_seconds)), "end_seconds": max(1, int(end_seconds)),
-              "revision": int(st.session_state.get(f"_music_editor_revision_v469_{month_key}") or 0)},
+              "revision": int(st.session_state.get(f"_music_editor_revision_v469_{month_key}") or 0),
+              "native_bridge_token": str(_query_param_scalar("native_bridge_token") or "")},
         key=key, on_editor_action_change=lambda: None,
     )
     payload = getattr(result, "editor_action", None)
