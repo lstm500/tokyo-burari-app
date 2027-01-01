@@ -1,3 +1,4 @@
+# v673: Rhythm needs about 20 seconds of tapping for a tempo that holds to the end of a 5-minute song (measured: 4 taps 15%, 8s 55-60%, 15s 90-97%, 20s 98-100%). The panel counts down, saves by itself at 20 seconds, and says so when a shorter tap was saved.
 # v672: Rhythm taps stay open for 8 seconds after the last tap (was 1.8s, shorter than one photo); closing the panel saves at once.
 # v671: Rhythm on the movie is goal-first: a few taps and the photos follow the beat at once (no count, no register button, saved automatically, the movie keeps playing). A later short re-tap corrects drift.
 # v670: Rhythm taps use the touch time reported by the device (not the time the busy page got to handle it); a readable tempo can always be registered.
@@ -125,7 +126,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v672"
+APP_BUILD = "v673"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -28382,7 +28383,7 @@ _REPLAY_BEAT_PANEL_HTML_V666 = """
 <div class="burari-beat" id="burariBeat">
   <button id="burariBeatOpen" type="button"></button>
   <div id="burariBeatPanel" hidden>
-    <button id="burariBeatTap" type="button">&#129345; 曲に合わせて<br>ここを数回タップ</button>
+    <button id="burariBeatTap" type="button">&#129345; 曲に合わせて<br>ここを約20秒タップ</button>
     <div id="burariBeatState"></div>
     <div class="burari-beat-actions">
       <button id="burariBeatRemove" type="button" hidden>リズム同期をやめる</button>
@@ -28413,10 +28414,12 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     openButton.textContent = now ? `\u{1F941} リズム同期中・合わせ直す` : '\u{1F941} リズムを合わせる';
     openButton.classList.toggle('burari-beat-on', Boolean(now));
     openButton.hidden = !panel.hidden;
-    let text = now ? '写真は曲のリズムに合わせて切り替わります。ずれて見えたら、その場で数回タップすると直ります。'
-      : '「▶ 再生」中に、曲に合わせて数回タップしてください。すぐに写真の切り替わりがリズムに合います。';
-    if (taps.length > 0 && taps.length < 4) text = `タップ ${taps.length}回。あと${4 - taps.length}回、曲に合わせてタップしてください（急がなくて大丈夫です）。`;
-    else if (taps.length >= 4) text = '\u266A 合わせました。ボタンのふちの光り方が曲と合っていればOKです。続けるほど正確になり、手を止めると自動で保存します。';
+    let text = now ? '写真は曲のリズムに合わせて切り替わります。ずれて見えたら、もう一度約20秒タップすると直ります。'
+      : '「▶ 再生」中に、曲に合わせて約20秒タップしてください。タップを始めるとすぐ写真がリズムに合い、20秒で自動保存します。';
+    const left = Math.max(1, Math.ceil(needSeconds - span()));
+    if (taps.length > 0 && taps.length < 4) text = `タップ ${taps.length}回。そのまま曲に合わせて、約${needSeconds}秒タップを続けてください。`;
+    else if (taps.length >= 4 && span() < needSeconds) text = `\u266A 写真をリズムに合わせ始めました。正確に保存するため、あと約${left}秒タップを続けてください。`;
+    else if (taps.length >= 4) text = '\u266A 十分な長さです。ボタンのふちの光り方が曲と合っていればOKです。';
     state.textContent = note || text;
     removeButton.hidden = !now;
     if (build) build.textContent = (build.dataset.build || '') + (now ? `・1分間に約${Math.round(60 / now.beat)}拍` : '');
@@ -28433,31 +28436,34 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
   const combine = (burst) => {
     const beat = 60 / burst.bpm;
     if (burst.hinted) return {beat, anchor: burst.anchor};          // the published tempo is exact
-    if (base && Math.abs(beat / base.beat - 1) < 0.06) {
-      const count = Math.round((burst.anchor - base.anchor) / base.beat);
-      if (Math.abs(count) >= 16) {
-        // Same song, far from the earlier taps: the distance between the two spots
-        // measures the tempo far more exactly than either burst alone.
-        const refined = (burst.anchor - base.anchor) / count;
-        if (Math.abs(refined / base.beat - 1) < 0.03) return {beat: refined, anchor: burst.anchor};
-      }
-      if (taps.length < 16) return {beat: base.beat, anchor: burst.anchor};   // keep the proven tempo, fix the position
-    }
+    // v673: a short re-tap never replaces a tempo already in use that it agrees with;
+    // it only moves the position. Only about 20 seconds of taps measure a tempo well.
+    keptBase = Boolean(base && span() < needSeconds && Math.abs(beat / base.beat - 1) < 0.06);
+    if (keptBase) return {beat: base.beat, anchor: burst.anchor};
     return {beat, anchor: burst.anchor};
   };
   // v672: the taps stay open for 8 seconds after the last one. A photo is shown for 2
   // seconds or more, so a shorter wait ended before the user could even react.
   const idleMs = 8000;
+  // v673: measured with a hand error of 0.05s, the share of tempos that stay on the beat
+  // to the end of a 5-minute song is 15% after 4 taps, 55-60% after 8 seconds, 90-97%
+  // after 15 seconds and 98-100% after 20 seconds. So 20 seconds is what gets asked for.
+  const needSeconds = 20;
+  const span = () => (taps.length > 1 ? taps[taps.length - 1].p - taps[0].p : 0);
+  let savedFull = false, keptBase = false;
+  const store = (full) => {
+    const now = current();
+    if (!dirty || !now) return;
+    dirty = false;
+    const about = `1分間に約${Math.round(60 / now.beat)}拍`;
+    if (!send(60 / now.beat, now.anchor)) note = 'いまの再生には反映しています。保存はできませんでした（画面を更新すると保存できます）。';
+    else if (full) note = `\u2705 読み取って保存しました（${about}）。タップをやめて大丈夫です。`;
+    else note = `保存しました（${about}）。ただしタップが約${Math.max(1, Math.round(span()))}秒と短いため、曲の後半でずれることがあります。約${needSeconds}秒続けると正確になります。`;
+  };
   const finish = () => {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
-    const now = current();
-    if (dirty && now) {
-      dirty = false;
-      note = send(60 / now.beat, now.anchor)
-        ? '\u2705 保存しました。ずれて見えたら、その場でまた数回タップすると直ります。'
-        : 'いまの再生には反映しています。保存はできませんでした（画面を更新すると保存できます）。';
-    }
-    taps = []; render();
+    store(savedFull || keptBase || span() >= needSeconds);
+    taps = []; savedFull = false; render();
   };
   const pressOrder = {pointerdown: 0, touchstart: 1, mousedown: 2, click: 3};
   let lastPressAt = -1e9, lastPressKind = 99;
@@ -28468,21 +28474,23 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     if (echo) return;
     lastPressAt = pressedAt;
     if (!active()) { taps = []; note = '先に「▶ 再生」でムービーを再生してください。'; render(); return; }
-    note = '';
-    if (!taps.length || pressedAt - lastTapAt > idleMs) { taps = []; base = current(); }
+    if (!savedFull || pressedAt - lastTapAt > idleMs) note = '';
+    if (!taps.length || pressedAt - lastTapAt > idleMs) { taps = []; base = current(); savedFull = false; }
     lastTapAt = pressedAt;
     taps.push({p: pressedAt / 1000, s: burariBeatClockSecondsV665() - (performance.now() - pressedAt) / 1000});
-    if (taps.length > 80) taps = taps.slice(-80);
+    if (taps.length > 160) taps = taps.slice(-160);
     tap.classList.add('is-hit'); setTimeout(() => tap.classList.remove('is-hit'), 90);
     let burst = null;
     let hint = 0;
     try { const h = window.parent.__burariBpmHintV671; if (h && h.video_id === burariBeatVideoIdV671) hint = Number(h.bpm) || 0; } catch (_) {}
-    try { burst = burariFitBeatTapsV669(taps, 4, hint, (base && taps.length < 16) ? 60 / base.beat : 0); } catch (_) {}
+    try { burst = burariFitBeatTapsV669(taps, 4, hint, (base && span() < needSeconds) ? 60 / base.beat : 0); } catch (_) {}
     if (burst) {
       const next = combine(burst);
       burariSetBeatV671(next.beat, next.anchor);     // takes effect on the very next photo
       dirty = true;
     }
+    // Long enough: save now, without waiting for the hand to stop.
+    if (burst && !savedFull && span() >= needSeconds) { savedFull = true; store(true); }
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(finish, idleMs);
     render();
