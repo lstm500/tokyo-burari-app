@@ -1,3 +1,4 @@
+# v674: Speed: the storage inventory (one list request per folder, 200+ in a row) has its own worker pool, so photo-URL signing and replay/tag/home reads no longer queue behind it.
 # v673: Rhythm needs about 20 seconds of tapping for a tempo that holds to the end of a 5-minute song (measured: 4 taps 15%, 8s 55-60%, 15s 90-97%, 20s 98-100%). The panel counts down, saves by itself at 20 seconds, and says so when a shorter tap was saved.
 # v672: Rhythm taps stay open for 8 seconds after the last tap (was 1.8s, shorter than one photo); closing the panel saves at once.
 # v671: Rhythm on the movie is goal-first: a few taps and the photos follow the beat at once (no count, no register button, saved automatically, the movie keeps playing). A later short re-tap corrects drift.
@@ -126,7 +127,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v673"
+APP_BUILD = "v674"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -14873,6 +14874,14 @@ def _read_executor_v467():
 
 
 @st.cache_resource(show_spinner=False)
+def _storage_list_executor_v674():
+    # v674: the storage inventory sends one list request per folder (200+ in a row,
+    # about 0.17s each). In the shared read pool it held all four workers for many
+    # seconds, and foreground reads (URL signing, replay, tags, Home) waited behind it.
+    return ThreadPoolExecutor(max_workers=4, thread_name_prefix="burari-storage-list")
+
+
+@st.cache_resource(show_spinner=False)
 def _framing_executor_v467():
     # Separate from IO listing so queued image jobs cannot starve Home.
     return ThreadPoolExecutor(max_workers=2, thread_name_prefix="burari-framing")
@@ -14927,7 +14936,7 @@ def _list_member_storage_objects(max_depth=4, *, _owner=None, _client=None):
         if not level:
             break
         # At most four requests in flight; no per-folder thread creation.
-        entries = list(_read_executor_v467().map(fetch, [x[0] for x in level]))
+        entries = list(_storage_list_executor_v674().map(fetch, [x[0] for x in level]))
         frontier = []
         for (folder, depth), children in zip(level, entries):
             tree[folder] = children
