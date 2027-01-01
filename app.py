@@ -1,3 +1,4 @@
+# v680: Rhythm follows the hand: the pace you tap is the pace of the flash and of the photo changes (never doubled). Each photo still gets its minimum time; it changes on the first tapped-pace beat after that.
 # v679: Rhythm: the song tempo is looked up on the web in the background and used at once (photos and the flashing button follow it with no taps); taps only place the beat. Slow taps (every 2 beats) are read. The panel says what to do and shows progress. AI tags 赤ちゃん/乳児/幼児 are merged into 子ども.
 # v678: Speed: a movie whose photos have no saved framing yet read each whole original photo (about 1s each, two at a time) only to learn its width, height and rotation. It now reads the first 256KB of each (six at a time); the result is the same. Also: the run summary takes its page from the start of the run.
 # v677: Speed: reopening the app reuses the account row read within the last hour for the saved-login check (was one 0.7s database read on every new connection). Any account change made in the app clears it at once.
@@ -132,7 +133,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v679"
+APP_BUILD = "v680"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23710,16 +23711,10 @@ function burariFitBeatTapsV669(taps, minTaps = 8, hintBpm = 0, knownBpm = 0) {
     return {slope, intercept: (sy - slope * sx) / m};
   };
   const gaps = []; for (let i = 1; i < n; i += 1) gaps.push(taps[i].p - taps[i - 1].p);
-  let typical = median(gaps);
-  // v679: a slow hand (one tap every 2 or 4 beats) still marks beats: read it as such
-  // instead of giving up, so the grid contains every tapped moment.
-  let fold = 1;
-  while (typical / fold >= 1.2 && fold < 4) fold *= 2;
-  if (!(typical > 0.25 && typical / fold < 1.5)) return null;       // 40-240 beats per minute
-  if (fold > 1) {
-    const folded = burariFitBeatTapsV669Core(taps, typical, hintBpm, knownBpm, fold);
-    if (folded) return folded;
-  }
+  const typical = median(gaps);
+  // The pace of the hand is the pace that is kept (one tap every 0.25 to 4.5 seconds).
+  // It is never doubled or halved: a slow hand asks for slow photo changes.
+  if (!(typical > 0.25 && typical < 4.5)) return null;
   return burariFitBeatTapsV669Core(taps, typical, hintBpm, knownBpm, 1);
 }
 function burariFitBeatTapsV669Core(taps, typical, hintBpm, knownBpm, fold) {
@@ -23740,13 +23735,13 @@ function burariFitBeatTapsV669Core(taps, typical, hintBpm, knownBpm, fold) {
     index += step * fold; last = taps[i].p; pairs.push([index, taps[i].p]);
   }
   let line = regress(pairs);
-  if (!line || !(line.slope > 0.25 && line.slope < 1.5)) return null;
+  if (!line || !(line.slope > 0.25 && line.slope < 4.5)) return null;
   // Keep the taps that sit near the beat; a few early/late ones are normal for a hand.
   let kept = pairs;
   for (let pass = 0; pass < 2; pass += 1) {
     const near = pairs.filter(([i, t]) => Math.abs(t - (line.intercept + line.slope * i)) <= 0.25 * line.slope);
     if (near.length < 6) break;
-    const next = regress(near); if (!next || !(next.slope > 0.25 && next.slope < 1.5)) break;
+    const next = regress(near); if (!next || !(next.slope > 0.25 && next.slope < 4.5)) break;
     kept = near; line = next;
   }
   let err = 0; for (const [i, t] of kept) { const d = t - (line.intercept + line.slope * i); err += d * d; }
@@ -23757,13 +23752,21 @@ function burariFitBeatTapsV669Core(taps, typical, hintBpm, knownBpm, fold) {
   let bpm = 60 / line.slope, anchor = line.intercept, hinted = false, known = false;
   // v671: when the song's published tempo (or its half/double) agrees with the taps,
   // use it: it is exact, while a handful of taps is only approximate.
-  for (const candidate of (hintBpm > 0 ? [hintBpm, hintBpm * 2, hintBpm / 2] : [])) {
-    if (candidate >= 40 && candidate <= 240 && Math.abs(bpm / candidate - 1) < 0.05) { bpm = candidate; hinted = true; break; }
+  // The published tempo makes the hand's pace exact without changing it: the pace is
+  // the song's beat, or every 2nd / 4th / 8th beat, or twice the beat - whichever the hand did.
+  for (const candidate of (hintBpm > 0 ? [hintBpm, hintBpm / 2, hintBpm / 4, hintBpm / 8, hintBpm * 2] : [])) {
+    if (candidate >= 13 && candidate <= 240 && Math.abs(bpm / candidate - 1) < 0.05) { bpm = candidate; hinted = true; break; }
   }
   // A tempo already in use for this song: with it, a short burst only has to find the position.
-  if (!hinted && knownBpm >= 40 && knownBpm <= 240 && Math.abs(bpm / knownBpm - 1) < 0.05) { bpm = knownBpm; known = true; }
-  if (hinted || known || Math.abs(bpm - Math.round(bpm)) < 0.45) {
-    if (!hinted && !known) bpm = Math.round(bpm);
+  if (!hinted && knownBpm >= 13 && knownBpm <= 240 && Math.abs(bpm / knownBpm - 1) < 0.05) { bpm = knownBpm; known = true; }
+  // Recorded music has a whole-number tempo; a slow hand taps every 2nd/4th beat of it.
+  let whole = 0;
+  if (!hinted && !known) {
+    let every = 1; while (bpm * every < 60 && every < 8) every *= 2;
+    if (Math.abs(bpm * every - Math.round(bpm * every)) < 0.45) whole = Math.round(bpm * every) / every;
+  }
+  if (hinted || known || whole) {
+    if (whole) bpm = whole;
     let sum = 0; for (const [i, t] of kept) sum += t - (60 / bpm) * i;
     anchor = sum / kept.length;
   }
@@ -24458,7 +24461,7 @@ def _normalize_music_beats_v665(raw):
             anchor = float(value.get("anchor") or 0)
         except (TypeError, ValueError):
             continue
-        if not (40 <= bpm <= 240) or not (0 <= anchor < 86400):
+        if not (13 <= bpm <= 240) or not (0 <= anchor < 86400):   # v680: a slow hand pace is a valid pace
             continue
         beats[video_id] = {"bpm": round(bpm, 3), "anchor": round(anchor, 3),
                            "updated_at": str(value.get("updated_at") or "")[:40]}
@@ -24617,7 +24620,7 @@ def save_music_beat_v665(video_id, bpm, anchor):
         anchor = float(anchor or 0)
     except (TypeError, ValueError):
         bpm, anchor = 0.0, 0.0
-    if 40 <= bpm <= 240 and 0 <= anchor < 86400:
+    if 13 <= bpm <= 240 and 0 <= anchor < 86400:
         beats[video_id] = {"bpm": bpm, "anchor": anchor, "updated_at": now_jst().isoformat()}
     else:
         beats.pop(video_id, None)
@@ -28836,9 +28839,9 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     try { auto = Boolean(burariBeatAutoV679); } catch (_) {}
     // v679: say what to do next, in order, and only claim what has really happened.
     let text;
-    if (!now) text = '\u2460 上の「\u25B6 再生」で曲を流す\n\u2461 曲に合わせて、黄色いボタンを手拍子のようにトントンとたたく（約20秒）\n\u2462 ボタンが曲に合わせて白く光れば完了です（自動で保存）';
+    if (!now) text = '\u2460 上の「\u25B6 再生」で曲を流す\n\u2461 写真を切り替えたい速さで、曲に合わせて黄色いボタンをトントンとたたく（約20秒）\n\u2462 たたいた速さでボタンが白く光れば完了です（自動で保存）';
     else if (auto) text = 'この曲のテンポは自動で合わせています。\nボタンが白く光るタイミングが曲とずれていたら、曲に合わせて数回トントンとたたくと合います。';
-    else text = '設定済みです。写真は曲のリズムで切り替わり、ボタンは拍ごとに白く光ります。\nずれて見えたら、曲に合わせてたたき直してください。';
+    else text = '設定済みです。写真は、ボタンが白く光るタイミング（たたいた速さ）で切り替わります。1枚の最低表示時間は守ります。\n速さや位置を変えたいときは、たたき直してください。';
     const left = Math.max(1, Math.ceil(needSeconds - span()));
     if (taps.length > 0 && !tapRead) text = taps.length < 4 ? `トン ${taps.length}回。そのまま続けてください。` : 'まだ読み取れていません。曲の拍に合わせて、同じ間隔でたたき続けてください。';
     else if (taps.length > 0 && tapRead && quick) text = '\u266A 合いました。白く光るタイミングが曲と合っていれば、手を止めて大丈夫です。';
@@ -28848,7 +28851,7 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     const bar = document.querySelector('#burariBeatBar > i');
     if (bar) bar.style.width = `${taps.length ? Math.round(Math.min(1, (quick && tapRead) ? 1 : span() / needSeconds) * 100) : 0}%`;
     removeButton.hidden = !now;
-    if (build) build.textContent = (build.dataset.build || '') + (now ? `・1分間に約${Math.round(60 / now.beat)}拍` : '');
+    if (build) build.textContent = (build.dataset.build || '') + (now ? `・${now.beat.toFixed(2)}秒ごと` : '');
     grow();
   };
   const send = (bpm, anchor) => {
@@ -29375,7 +29378,7 @@ function burariStartSlideVoiceV469() {{
       const burariBeatVideoIdV671 = {json.dumps(str(video_id))};
       function burariSetBeatV671(beatSeconds, anchorSeconds, fromTaps = true) {{
         const beat = Number(beatSeconds), anchor = Number(anchorSeconds);
-        const valid = Number.isFinite(beat) && beat >= 0.25 && beat <= 1.5 && Number.isFinite(anchor);
+        const valid = Number.isFinite(beat) && beat >= 0.25 && beat <= 4.5 && Number.isFinite(anchor);
         burariBeatSecondsV665 = valid ? beat : 0;
         burariBeatAnchorV665 = valid ? anchor : 0;
         if (fromTaps) {{ burariBeatFromTapsV671 = true; burariBeatAutoV679 = false; }}
@@ -29388,7 +29391,7 @@ function burariStartSlideVoiceV469() {{
         let saved = null;
         try {{ const all = window.parent.__burariBeatsV671; if (!all) return false; saved = all[burariBeatVideoIdV671] || null; }} catch (_) {{ return false; }}
         const bpm = saved ? Number(saved.bpm) : 0;
-        if (bpm >= 40 && bpm <= 240) {{
+        if (bpm >= 13 && bpm <= 240) {{
           burariBeatAutoV679 = false;
           if (Math.abs(burariBeatSecondsV665 - 60 / bpm) > 1e-9 || burariBeatAnchorV665 !== Number(saved.anchor)) burariSetBeatV671(60 / bpm, Number(saved.anchor), false);
         }} else {{
@@ -29398,7 +29401,10 @@ function burariStartSlideVoiceV469() {{
           try {{ const h = window.parent.__burariBpmHintV671; if (h && h.video_id === burariBeatVideoIdV671) hint = Number(h.bpm) || 0; }} catch (_) {{}}
           if (hint >= 40 && hint <= 240 && !burariBeatSecondsV665) {{
             burariBeatAutoV679 = true;
-            burariSetBeatV671(60 / hint, burariStartSeconds, false);
+            // No hand pace yet: a calm pace of about one to two seconds, on the song's beats.
+            let pace = 60 / hint;
+            while (pace < 1.0) pace *= 2;
+            burariSetBeatV671(pace, burariStartSeconds, false);
           }}
         }}
         return true;
@@ -29459,11 +29465,16 @@ function burariStartSlideVoiceV469() {{
       function burariSnapToBeatMsV665(plannedMs, minimumMs) {{
         if (!burariBeatUsableV665()) return plannedMs;
         const now = burariBeatClockSecondsV665();
-        const step = burariBeatSecondsV665 * (plannedMs / 1000 >= burariBeatSecondsV665 * 4 ? 2 : 1);
+        // v680: the grid is the pace the hand tapped; photos change only on it.
+        const step = burariBeatSecondsV665;
         let cut = burariBeatAnchorV665 + Math.round((now + plannedMs / 1000 - burariBeatAnchorV665) / step) * step;
-        // Too early for this photo: take the first single beat after its minimum instead.
-        if ((cut - now) * 1000 < minimumMs + burariBeatLeadMsV665) {{
-          cut = burariBeatAnchorV665 + Math.ceil((now + (minimumMs + burariBeatLeadMsV665) / 1000 - burariBeatAnchorV665) / burariBeatSecondsV665) * burariBeatSecondsV665;
+        // v680: "as close to the hand's pace as possible". A plain photo may change up to
+        // 20% before its usual minimum (1.6 s instead of 2.0 s) when that is what keeps it on
+        // the tapped pace; a photo with a voice is never cut before the voice has ended.
+        const floorMs = minimumMs <= burariMinimumDisplayMs ? minimumMs * 0.8 : minimumMs;
+        // Too early for this photo: take the first beat of that pace after its minimum instead.
+        if ((cut - now) * 1000 < floorMs + burariBeatLeadMsV665) {{
+          cut = burariBeatAnchorV665 + Math.ceil((now + (floorMs + burariBeatLeadMsV665) / 1000 - burariBeatAnchorV665) / burariBeatSecondsV665) * burariBeatSecondsV665;
         }}
         if (cut > burariStrictEndSeconds - 0.05) return plannedMs;
         return (cut - now) * 1000 - burariBeatLeadMsV665;
@@ -30884,7 +30895,9 @@ function burariStartSlideVoiceV469() {{
             return;
           }}
           burariCompleteCurrentSlide();
-        }}, Math.max(hasOverride ? 0 : currentMinimumMs, plannedMs));
+        // v680: a time placed on the tapped pace is used as it is (it already respects the
+        // photo's minimum, with the small allowance explained in burariSnapToBeatMsV665).
+        }}, Math.max((hasOverride || burariBeatUsableV665()) ? 0 : currentMinimumMs, plannedMs));
       }}
 
       function burariStartSlideLoopOnce() {{
