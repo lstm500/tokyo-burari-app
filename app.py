@@ -1,3 +1,4 @@
+# v684: Saving a rhythm no longer redraws the page (it restarted the movie, and the restarted movie came up without the rhythm): the save runs in its own part of the page, and the player also keeps what was tapped on this page.
 # v683: Rhythm is kept for good: the panel checks that the save really arrived (and sends it again if not), a saved rhythm is picked up whenever the page gets it, two writers can no longer overwrite each other, and a rhythm tapped for 15s+ is not bent to a looked-up tempo that disagrees.
 # v682: Replay plan counts each photo at the time it really takes on the tapped pace (was 2.0s, so 130+ were planned and under 100 shown), and picks photos evenly across the whole period instead of at random.
 # v681: Rhythm: the tapped pace is nudged onto the song - to the nearest whole number of song beats (1, 2, 3, 4, 6, 8 beats or half a beat) when the song tempo is known and the hand is within 12% of it.
@@ -136,7 +137,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v683"
+APP_BUILD = "v684"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -29015,10 +29016,12 @@ export default function(component) {
   const {setTriggerValue} = component;
   // The replay player (an iframe of this page) hands a tapped tempo to this function.
   const submit = (payload) => {
-    setTriggerValue('beat', {
-      video_id: String(payload?.video_id || ''), bpm: Number(payload?.bpm || 0), anchor: Number(payload?.anchor || 0),
-      token: `${Date.now()}:${Math.random()}`,
-    });
+    const videoId = String(payload?.video_id || ''), bpm = Number(payload?.bpm || 0), anchor = Number(payload?.anchor || 0);
+    // v684: what was tapped on this page is kept on the page itself as well, so a player
+    // that is rebuilt (for any reason) continues with it at once. null = switched off.
+    window.__burariBeatsLocalV684 = window.__burariBeatsLocalV684 || {};
+    window.__burariBeatsLocalV684[videoId] = bpm > 0 ? {bpm, anchor} : null;
+    setTriggerValue('beat', {video_id: videoId, bpm, anchor, token: `${Date.now()}:${Math.random()}`});
     return true;
   };
   window.__burariBeatSubmitV666 = submit;
@@ -29042,6 +29045,30 @@ def _replay_beat_bridge_component_v666():
 
 
 def _handle_replay_beat_bridge_v666(video_id, playback=None):
+    # v684: the save used to redraw the whole page. When the photo list had changed in the
+    # meantime (new photos being tagged), that rebuilt the player: the movie restarted, and
+    # it restarted before the saved rhythm had reached the page. As its own fragment, a
+    # save redraws only this invisible bridge; the player is not touched.
+    playback = playback if isinstance(playback, dict) else {}
+    title, author = str(playback.get("title") or ""), str(playback.get("author_name") or "")
+    if hasattr(st, "fragment"):
+        _replay_beat_bridge_fragment_v684(str(video_id or ""), title, author)
+    else:
+        _replay_beat_bridge_body_v684(video_id, {"title": title, "author_name": author})
+
+
+@st.fragment
+def _replay_beat_bridge_fragment_v684(video_id, title, author):
+    if _replay_beat_bridge_body_v684(video_id, {"title": title, "author_name": author}):
+        # Draw the bridge once more so the page receives the value that was just stored
+        # (the panel checks it). Only this fragment is redrawn.
+        try:
+            st.rerun(scope="fragment")
+        except Exception:
+            pass  # not in a fragment redraw: the next redraw delivers it
+
+
+def _replay_beat_bridge_body_v684(video_id, playback=None):
     """Receive a tempo tapped on the movie and store it before the player is built."""
     try:
         stored_beats = get_music_beats_v665()
@@ -29061,24 +29088,26 @@ def _handle_replay_beat_bridge_v666(video_id, playback=None):
             on_beat_change=lambda: None,
         )
     except Exception:
-        return  # the movie itself must keep working without the bridge
+        return False  # the movie itself must keep working without the bridge
     payload = getattr(result, "beat", None)
     if not isinstance(payload, dict):
-        return
+        return False
     token = str(payload.get("token") or "")
     if not token or token == st.session_state.get("_replay_beat_bridge_consumed_v666"):
-        return
+        return False
     st.session_state["_replay_beat_bridge_consumed_v666"] = token
     if str(payload.get("video_id") or "") != str(video_id or ""):
-        return
+        return False
     try:
         # Quiet on purpose: the player already shows the result and keeps playing.
         saved_beat = save_music_beat_v665(video_id, payload.get("bpm"), payload.get("anchor"))
         _perf_log_v457("replay:beat_saved", duration_ms=0, force=True,
                        meta={"bpm": round(float(saved_beat.get("bpm") or 0), 2), "removed": not bool(saved_beat)})
+        return True
     except Exception as exc:
         st.toast("リズムを保存できませんでした。もう一度タップしてください。")
         _perf_log_v457("replay:beat_save_error", duration_ms=0, meta={"error_type": type(exc).__name__}, force=True)
+    return False
 
 
 def render_monthly_replay_player(period_label, review, playback, photo_items, curated_mode=False, curation_toggle=False):
@@ -29455,7 +29484,12 @@ function burariStartSlideVoiceV469() {{
       function burariLoadSavedBeatV671() {{
         if (burariBeatFromTapsV671) return true;
         let saved = null;
-        try {{ const all = window.parent.__burariBeatsV671; if (!all) return false; saved = all[burariBeatVideoIdV671] || null; }} catch (_) {{ return false; }}
+        try {{
+          const all = window.parent.__burariBeatsV671; if (!all) return false; saved = all[burariBeatVideoIdV671] || null;
+          // v684: a rhythm tapped on this page (newer than what the page was loaded with).
+          const local = window.parent.__burariBeatsLocalV684;
+          if (local && Object.prototype.hasOwnProperty.call(local, burariBeatVideoIdV671)) saved = local[burariBeatVideoIdV671];
+        }} catch (_) {{ return false; }}
         const bpm = saved ? Number(saved.bpm) : 0;
         if (bpm >= 13 && bpm <= 240) {{
           burariBeatAutoV679 = false;
