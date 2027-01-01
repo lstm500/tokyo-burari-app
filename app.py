@@ -1,3 +1,4 @@
+# v658: Photo library can be sorted newest-first or oldest-first (list and enlarged modes).
 # v657: Photo library shows up to 100 photos per page and adds direct page-jump controls.
 # v654: Single-tap GPS searches, explicit station mode and retryable geocoding.
 # v653: Raise BGM during voice playback from 40 to 55; lower voice RMS target from 0.14 to 0.13.
@@ -110,7 +111,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v657"
+APP_BUILD = "v658"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -47835,6 +47836,26 @@ def _render_photo_library_page_jump_v657(page_key, current_page, page_count, slo
         st.selectbox("ページを選ぶ", format_func=lambda number: f"{number}ページ", **common)
 
 
+PHOTO_LIBRARY_SORT_OPTIONS_V658 = ("新しい順", "昔の順")
+
+
+def _photo_library_sort_callback_v658(widget_key, sort_key):
+    """Apply a new sort order; restart the list at page 1 and keep the enlarged photo."""
+    value = st.session_state.get(widget_key)
+    if value not in PHOTO_LIBRARY_SORT_OPTIONS_V658 or value == st.session_state.get(sort_key):
+        return
+    st.session_state[sort_key] = value
+    st.session_state["_all_photo_library_page_v418"] = 0
+    try:
+        count = int(st.session_state.get("_all_photo_library_count_v658") or 0)
+        index = int(st.session_state.get("_all_photo_library_enlarged_index_v419") or 0)
+    except (TypeError, ValueError):
+        return
+    if count > 0:
+        # The order is reversed, so the same photo now sits at the mirrored position.
+        st.session_state["_all_photo_library_enlarged_index_v419"] = max(0, min(count - 1, count - 1 - index))
+
+
 def page_photo_library_v418():
     page_top("🖼️ これまで撮った写真")
     render_photo_favorite_notice()
@@ -47856,13 +47877,19 @@ def page_photo_library_v418():
         return
 
     photos = [photo for photo in photos if isinstance(photo, dict) and not photo_is_video(photo)]
+    sort_key = "_all_photo_library_sort_v658"
+    sort_order = str(st.session_state.get(sort_key) or "")
+    if sort_order not in PHOTO_LIBRARY_SORT_OPTIONS_V658:
+        sort_order = PHOTO_LIBRARY_SORT_OPTIONS_V658[0]
+        st.session_state[sort_key] = sort_order
     photos.sort(
         key=lambda photo: (str(photo.get("captured_at") or ""), str(photo.get("id") or "")),
-        reverse=True,
+        reverse=(sort_order == PHOTO_LIBRARY_SORT_OPTIONS_V658[0]),
     )
     if not photos:
         st.info("まだ保存されている写真はありません。")
         return
+    st.session_state["_all_photo_library_count_v658"] = len(photos)
 
     st.caption(f"保存している写真：{len(photos)}枚")
     st.caption("写真を長押しすると複数削除モードになります。")
@@ -47884,6 +47911,17 @@ def page_photo_library_v418():
         horizontal=True,
         key=mode_key,
         label_visibility="collapsed",
+    )
+    sort_widget_key = "_all_photo_library_sort_widget_v658"
+    st.session_state[sort_widget_key] = sort_order
+    st.radio(
+        "写真の並び順",
+        list(PHOTO_LIBRARY_SORT_OPTIONS_V658),
+        horizontal=True,
+        key=sort_widget_key,
+        label_visibility="collapsed",
+        on_change=_photo_library_sort_callback_v658,
+        args=(sort_widget_key, sort_key),
     )
 
     index_key = "_all_photo_library_enlarged_index_v419"
