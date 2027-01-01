@@ -1,3 +1,4 @@
+# v664: Music/time editor of a tag movie gets a one-tap "この内容でムービーを保存" button (apply + save in one step).
 # v663: Replay player gets a "厳選モード" button beside 再生/最初から; the MP4 "スマホに保存" block and the big curation box are removed.
 # v662: The YouTube song search is folded by default; a button shows/hides it, and it closes after a song is picked.
 # v661: Search YouTube by song or artist name inside the music settings (YouTube Data API; needs YOUTUBE_API_KEY).
@@ -116,7 +117,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v663"
+APP_BUILD = "v664"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23467,6 +23468,7 @@ _MUSIC_EDITOR_HTML_V469 = """
   <div class="music-summary" aria-live="polite"></div>
   <div class="music-error" hidden role="alert"></div>
   <div class="music-actions">
+    <button type="button" data-action="apply_save" class="music-save-movie" hidden>\U0001f4be \u3053\u306e\u5185\u5bb9\u3067\u30e0\u30fc\u30d3\u30fc\u3092\u4fdd\u5b58</button>
     <button type="button" data-action="apply" class="music-primary music-apply">\u3053\u306e\u97f3\u697d\u3067\u30e0\u30fc\u30d3\u30fc\u3092\u8a66\u3059\uff08\u4fdd\u5b58\u3057\u306a\u3044\uff09</button>
     <div class="music-helper-actions"><button type="button" data-action="guess">AI\u306b\u304a\u3059\u3059\u3081\u6642\u9593</button><button type="button" data-action="save">\u97f3\u697d\u3060\u3051\u4fdd\u5b58</button><button type="button" data-action="clear">\u8a2d\u5b9a\u3092\u30ea\u30bb\u30c3\u30c8</button></div>
   </div>
@@ -23500,6 +23502,8 @@ _MUSIC_EDITOR_CSS_V469 = """
 .music-pad-zero {grid-column:span 2;}
 .music-pad-actions {display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;}
 .music-editor-469 .music-primary {color:white;background:#2563eb;border-color:#2563eb;}
+.music-editor-469 .music-save-movie {width:100%;min-height:52px;margin-bottom:8px;font-size:16px;font-weight:750;color:white;background:#16a34a;border-color:#16a34a;}
+.music-editor-469 .music-save-movie[hidden] {display:none;}
 .music-apply {width:100%;}
 .music-helper-actions {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:8px;}
 .music-helper-actions button {font-size:12px;line-height:1.4;padding:8px 4px;}
@@ -23588,6 +23592,7 @@ export default function(component) {
     parts[part]=digits||'0';render();
   };
   url.value=draft.url;
+  root.querySelector('.music-save-movie').hidden=!(data?.movie_save===true)||mode==='library';
   root.querySelector('.music-url-block').hidden=mode==='time';
   root.querySelector('.music-helper-actions').hidden=mode==='time'||mode==='library';
   if(mode==='library'){const b=root.querySelector('.music-apply');b.textContent='\u3053\u306e\u97f3\u697d\u3092\u4fdd\u5b58';b.dataset.action='save';}
@@ -23917,18 +23922,19 @@ def _music_editor_component_v469():
         css=_MUSIC_EDITOR_CSS_V469, js=_perf_instrument_js_v466(_MUSIC_EDITOR_JS_V469))
 
 
-def _render_music_editor_v469(month_key, youtube_url, start_seconds, end_seconds, mode="music"):
+def _render_music_editor_v469(month_key, youtube_url, start_seconds, end_seconds, mode="music", movie_save=False):
     scope = f"{current_family_key()}|{current_member_key()}|{month_key}|{mode}"
     key = "music_editor_v472_" + hashlib.sha256(scope.encode()).hexdigest()[:20]
     result = _music_editor_component_v469()(
         data={"scope": scope, "mode": mode, "youtube_url": str(youtube_url or ""),
               "start_seconds": max(0, int(start_seconds)), "end_seconds": max(1, int(end_seconds)),
               "revision": int(st.session_state.get(f"_music_editor_revision_v469_{month_key}") or 0),
+              "movie_save": bool(movie_save),
               "native_bridge_token": str(_query_param_scalar("native_bridge_token") or "")},
         key=key, on_editor_action_change=lambda: None,
     )
     payload = getattr(result, "editor_action", None)
-    if not isinstance(payload, dict) or str(payload.get("action") or "") not in {"apply", "guess", "save", "clear"}:
+    if not isinstance(payload, dict) or str(payload.get("action") or "") not in {"apply", "apply_save", "guess", "save", "clear"}:
         return {}
     token = str(payload.get("token") or "")
     if not token or token == st.session_state.get(key + "_consumed"):
@@ -23939,8 +23945,20 @@ def _render_music_editor_v469(month_key, youtube_url, start_seconds, end_seconds
     except (TypeError, ValueError, OverflowError):
         return {}
     st.session_state[key + "_consumed"] = token
-    return {"action": payload["action"], "youtube_url": str(payload.get("youtube_url") or "").strip(),
-            "start_seconds": start, "end_seconds": end}
+    # v664: "apply_save" is a normal apply that additionally asks the page to save the movie.
+    save_movie = payload["action"] == "apply_save"
+    return {"action": "apply" if save_movie else payload["action"],
+            "youtube_url": str(payload.get("youtube_url") or "").strip(),
+            "start_seconds": start, "end_seconds": end, "save_movie": save_movie}
+
+
+def _movie_save_available_v664(review):
+    """Only AI-tag movies have a saved-movie record that the editor can update directly."""
+    return isinstance(review, dict) and str(review.get("_review_scope_type") or "").strip().lower() in {"tag", "ai_tag"}
+
+
+def _movie_save_request_key_v664(month_key):
+    return f"_movie_save_request_v664_{month_key}"
 
 
 def get_saved_music_library(force=False):
@@ -30244,7 +30262,8 @@ def render_monthly_music_settings(month_key, bundle, review, expanded=True):
 
         editor = _render_music_editor_v469(
             month_key, st.session_state.get(url_key, ""),
-            st.session_state.get(start_key, 48), st.session_state.get(end_key, 68))
+            st.session_state.get(start_key, 48), st.session_state.get(end_key, 68),
+            movie_save=_movie_save_available_v664(review))
         current_url = str(editor.get("youtube_url", st.session_state.get(url_key, "")) or "").strip()
         video_id = parse_youtube_video_id(current_url)
         start_seconds = max(0, int(editor.get("start_seconds", st.session_state.get(start_key, 48))))
@@ -30329,6 +30348,8 @@ def render_monthly_music_settings(month_key, bundle, review, expanded=True):
                     reason_key: applied_payload["reason"],
                 }
                 st.session_state[f"monthly_music_settings_open_{month_key}"] = False
+                if editor.get("save_movie"):
+                    st.session_state[_movie_save_request_key_v664(month_key)] = True
                 st.success(
                     f"{_format_music_time_v472(start_seconds)}〜{_format_music_time_v472(end_seconds)} でムービーをプレビューしています。"
                     "ムービーは保存していません。"
@@ -30413,7 +30434,9 @@ def render_monthly_time_settings(month_key, review):
 
     with st.container(border=True):
         st.markdown("**音楽を再生する時間**")
-        editor = _render_music_editor_v469(month_key, current_url, current_start, current_end, mode="time")
+        editor = _render_music_editor_v469(
+            month_key, current_url, current_start, current_end, mode="time",
+            movie_save=_movie_save_available_v664(review))
         start_seconds = int(editor.get("start_seconds", current_start))
         end_seconds = int(editor.get("end_seconds", current_end))
         apply_clicked = editor.get("action") == "apply"
@@ -30444,6 +30467,8 @@ def render_monthly_time_settings(month_key, review):
                 "end_seconds": end_seconds,
             }
             st.session_state[f"monthly_time_settings_open_{month_key}"] = False
+            if editor.get("save_movie"):
+                st.session_state[_movie_save_request_key_v664(month_key)] = True
             st.success(f"{_format_music_time_v472(start_seconds)}〜{_format_music_time_v472(end_seconds)} を操作中のムービーに反映しました。ムービーは保存していません。")
             st.rerun()
 
@@ -49226,6 +49251,18 @@ def page_tag_review(embedded=False):
 
     # v406: a saved tag movie is a live tag query, not a frozen photo snapshot.
     movie_bundle = tag_movie_bundle_from_snapshot(bundle, review)
+    # v664: the editor's "この内容でムービーを保存" applied the music/time on the previous
+    # run; finish here by saving the movie with that applied setting.
+    if st.session_state.pop(_movie_save_request_key_v664(storage_key), None):
+        try:
+            saved_review = save_tag_replay_movie(scope_key, review, movie_bundle)
+            st.session_state[f"monthly_review_{storage_key}"] = saved_review
+            st.session_state["_tag_movie_saved_notice"] = "音楽の設定を反映して、振り返りムービーを保存しました。"
+            st.rerun()
+        except Exception as exc:
+            st.error("振り返りムービーを保存できませんでした。変更は試写として残っています。")
+            with st.expander("保護者向け詳細"):
+                st.code(str(exc))
     if _render_replay_music_settings_if_open_v471(storage_key, movie_bundle, review):
         return
     if review.get("_tag_movie_saved"):
