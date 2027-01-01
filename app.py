@@ -1,3 +1,4 @@
+# v672: Rhythm taps stay open for 8 seconds after the last tap (was 1.8s, shorter than one photo); closing the panel saves at once.
 # v671: Rhythm on the movie is goal-first: a few taps and the photos follow the beat at once (no count, no register button, saved automatically, the movie keeps playing). A later short re-tap corrects drift.
 # v670: Rhythm taps use the touch time reported by the device (not the time the busy page got to handle it); a readable tempo can always be registered.
 # v669: Rhythm taps are read tolerantly: uneven hand taps, a skipped beat or a double tap no longer block registration.
@@ -124,7 +125,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v671"
+APP_BUILD = "v672"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -28414,8 +28415,8 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     openButton.hidden = !panel.hidden;
     let text = now ? '写真は曲のリズムに合わせて切り替わります。ずれて見えたら、その場で数回タップすると直ります。'
       : '「▶ 再生」中に、曲に合わせて数回タップしてください。すぐに写真の切り替わりがリズムに合います。';
-    if (taps.length > 0 && taps.length < 4) text = 'そのまま続けてください…';
-    else if (taps.length >= 4) text = '\u266A 合わせました。ボタンのふちの光り方が曲と合っていればOKです。続けるほど正確になり、手を止めると保存します。';
+    if (taps.length > 0 && taps.length < 4) text = `タップ ${taps.length}回。あと${4 - taps.length}回、曲に合わせてタップしてください（急がなくて大丈夫です）。`;
+    else if (taps.length >= 4) text = '\u266A 合わせました。ボタンのふちの光り方が曲と合っていればOKです。続けるほど正確になり、手を止めると自動で保存します。';
     state.textContent = note || text;
     removeButton.hidden = !now;
     if (build) build.textContent = (build.dataset.build || '') + (now ? `・1分間に約${Math.round(60 / now.beat)}拍` : '');
@@ -28444,6 +28445,20 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     }
     return {beat, anchor: burst.anchor};
   };
+  // v672: the taps stay open for 8 seconds after the last one. A photo is shown for 2
+  // seconds or more, so a shorter wait ended before the user could even react.
+  const idleMs = 8000;
+  const finish = () => {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
+    const now = current();
+    if (dirty && now) {
+      dirty = false;
+      note = send(60 / now.beat, now.anchor)
+        ? '\u2705 保存しました。ずれて見えたら、その場でまた数回タップすると直ります。'
+        : 'いまの再生には反映しています。保存はできませんでした（画面を更新すると保存できます）。';
+    }
+    taps = []; render();
+  };
   const pressOrder = {pointerdown: 0, touchstart: 1, mousedown: 2, click: 3};
   let lastPressAt = -1e9, lastPressKind = 99;
   const onTapPress = (event) => {
@@ -28454,7 +28469,7 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     lastPressAt = pressedAt;
     if (!active()) { taps = []; note = '先に「▶ 再生」でムービーを再生してください。'; render(); return; }
     note = '';
-    if (!taps.length || pressedAt - lastTapAt > 3000) { taps = []; base = current(); }
+    if (!taps.length || pressedAt - lastTapAt > idleMs) { taps = []; base = current(); }
     lastTapAt = pressedAt;
     taps.push({p: pressedAt / 1000, s: burariBeatClockSecondsV665() - (performance.now() - pressedAt) / 1000});
     if (taps.length > 80) taps = taps.slice(-80);
@@ -28469,23 +28484,14 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
       dirty = true;
     }
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      saveTimer = 0;
-      const now = current();
-      if (dirty && now) {
-        dirty = false;
-        note = send(60 / now.beat, now.anchor)
-          ? '\u2705 保存しました。ずれて見えたら、その場でまた数回タップすると直ります。'
-          : 'いまの再生には反映しています。保存はできませんでした（画面を更新すると保存できます）。';
-      }
-      taps = []; render();
-    }, 1800);
+    saveTimer = setTimeout(finish, idleMs);
     render();
   };
   for (const name of ['pointerdown', 'touchstart', 'mousedown', 'click']) tap.addEventListener(name, onTapPress, {passive: true});
   openButton.addEventListener('click', () => { panel.hidden = false; note = ''; render(); });
   document.getElementById('burariBeatClose').addEventListener('click', () => {
     if (performance.now() - lastPressAt < 700) return;   // the release of a rhythm tap, not a real "close"
+    finish();                                             // closing saves at once
     panel.hidden = true; note = ''; render();
   });
   removeButton.addEventListener('click', () => {
