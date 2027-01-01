@@ -1,3 +1,4 @@
+# v665: Rhythm sync. Tap the beat once per song in the music editor; replay photo cuts then land on the beat (after a voice ends, on the next beat).
 # v664: Music/time editor of a tag movie gets a one-tap "この内容でムービーを保存" button (apply + save in one step).
 # v663: Replay player gets a "厳選モード" button beside 再生/最初から; the MP4 "スマホに保存" block and the big curation box are removed.
 # v662: The YouTube song search is folded by default; a button shows/hides it, and it closes after a song is picked.
@@ -117,7 +118,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v664"
+APP_BUILD = "v665"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23435,6 +23436,11 @@ _MUSIC_EDITOR_HTML_V469 = """
         <button type="button" data-preview="play-tail">▶ 終了の<br>5秒前から</button>
         <button type="button" data-preview="stop">■ 止める</button>
       </div>
+      <div class="music-beat">
+        <div class="music-beat-state"></div>
+        <button type="button" data-beat="tap" class="music-beat-tap">\U0001f941 \u66f2\u306e\u30ea\u30ba\u30e0\u306b\u5408\u308f\u305b\u3066<br>\u3053\u3053\u3092\u30bf\u30c3\u30d7</button>
+        <div class="music-beat-actions"><button type="button" data-beat="save" class="music-beat-save" hidden>\u3053\u306e\u30ea\u30ba\u30e0\u3092\u767b\u9332</button><button type="button" data-beat="remove" hidden>\u30ea\u30ba\u30e0\u306e\u767b\u9332\u3092\u6d88\u3059</button></div>
+      </div>
       <div class="music-preview-hint">動画の再生バーで聴きたい位置へ動かせます。「開始から聴く」は終了の位置で自動的に止まります。</div>
     </div>
   </div>
@@ -23504,6 +23510,14 @@ _MUSIC_EDITOR_CSS_V469 = """
 .music-editor-469 .music-primary {color:white;background:#2563eb;border-color:#2563eb;}
 .music-editor-469 .music-save-movie {width:100%;min-height:52px;margin-bottom:8px;font-size:16px;font-weight:750;color:white;background:#16a34a;border-color:#16a34a;}
 .music-editor-469 .music-save-movie[hidden] {display:none;}
+.music-editor-469 .music-beat {margin:10px 0 4px;padding:10px;border:1px dashed rgba(128,128,128,.45);border-radius:12px;}
+.music-editor-469 .music-beat-state {font-size:13px;line-height:1.5;margin-bottom:6px;}
+.music-editor-469 .music-beat-tap {width:100%;min-height:64px;font-size:15px;font-weight:750;line-height:1.35;touch-action:manipulation;user-select:none;-webkit-user-select:none;}
+.music-editor-469 .music-beat-tap.is-hit {background:#fde68a;}
+.music-editor-469 .music-beat-actions {display:flex;gap:8px;margin-top:8px;}
+.music-editor-469 .music-beat-actions button {flex:1;min-height:44px;}
+.music-editor-469 .music-beat-actions button[hidden] {display:none;}
+.music-editor-469 .music-beat-save {color:white;background:#16a34a;border-color:#16a34a;font-weight:750;}
 .music-apply {width:100%;}
 .music-helper-actions {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:8px;}
 .music-helper-actions button {font-size:12px;line-height:1.4;padding:8px 4px;}
@@ -23597,7 +23611,7 @@ export default function(component) {
   root.querySelector('.music-helper-actions').hidden=mode==='time'||mode==='library';
   if(mode==='library'){const b=root.querySelector('.music-apply');b.textContent='\u3053\u306e\u97f3\u697d\u3092\u4fdd\u5b58';b.dataset.action='save';}
   if(mode==='time')root.querySelector('.music-apply').textContent='\u3053\u306e\u6642\u9593\u3092\u518d\u751f\u306b\u53cd\u6620';
-  const onInput=()=>{draft.url=url.value;saveDraft();showError();};
+  const onInput=()=>{draft.url=url.value;saveDraft();showError();taps=[];tapFit=null;renderBeat();};
   const onClick=(event)=>{
     const button=event.target.closest('button');if(!button||!root.contains(button))return;
     event.preventDefault();showError();
@@ -23646,6 +23660,107 @@ export default function(component) {
     id = id.replace(/[^A-Za-z0-9_-]/g, '');
     return id.length >= 8 && id.length <= 15 ? id : '';
   };
+  // v665: rhythm registration. Taps are timed on the song's own clock, so the result
+  // (beat length + the position of one beat) can be replayed against the same video.
+  const beatState = root.querySelector('.music-beat-state');
+  const beatTap = root.querySelector('.music-beat-tap');
+  const beatSave = root.querySelector('[data-beat="save"]');
+  const beatRemove = root.querySelector('[data-beat="remove"]');
+  const beats = (data && typeof data.beats === 'object' && data.beats) ? data.beats : {};
+  let previewIframe = null, clockBase = null, taps = [], tapFit = null;
+  const onPlayerMessage = (event) => {
+    if (!previewIframe || event.source !== previewIframe.contentWindow) return;
+    let message = event.data;
+    if (typeof message === 'string') { try { message = JSON.parse(message); } catch (_) { return; } }
+    const seconds = message && message.info && message.info.currentTime;
+    if (typeof seconds === 'number' && Number.isFinite(seconds)) clockBase = {t: seconds, at: performance.now()};
+  };
+  window.addEventListener('message', onPlayerMessage);
+  // Fallback when those reports cannot be observed: notice the moment the reported
+  // position changes, which is (almost) the moment YouTube reported it.
+  let lastRawClock = null;
+  const clockPoll = setInterval(() => {
+    const raw = playerNumber('getCurrentTime');
+    if (raw === null || raw === lastRawClock) return;
+    lastRawClock = raw;
+    if (!clockBase || performance.now() - clockBase.at > 120) clockBase = {t: raw, at: performance.now()};
+  }, 40);
+  const isPlaying = () => { try { return Boolean(player && playerReady && player.getPlayerState && player.getPlayerState() === 1); } catch (_) { return false; } };
+  // YouTube reports its position only a few times per second; between reports we
+  // run the clock forward ourselves so a tap is not rounded to the last report.
+  const audioNow = () => {
+    const raw = playerNumber('getCurrentTime');
+    if (raw === null) return null;
+    if (clockBase && isPlaying()) {
+      const age = (performance.now() - clockBase.at) / 1000;
+      const estimate = clockBase.t + age;
+      if (age >= 0 && age < 1.5 && Math.abs(estimate - raw) < 0.6) return estimate;
+    }
+    return raw;
+  };
+  const fitTaps = (allTimes) => {
+    const first = fitTapsOnce(allTimes.map((t, i) => [i, t]));
+    if (!first || allTimes.length < 8) return first;
+    // One late or early tap should not bend the tempo: refit without clear outliers.
+    const kept = allTimes.map((t, i) => [i, t]).filter(([i, t]) => Math.abs(t - (first.rawAnchor + first.rawBeat * i)) <= Math.max(0.04, 2 * first.rms));
+    return (kept.length >= 8 && kept.length < allTimes.length) ? (fitTapsOnce(kept) || first) : first;
+  };
+  const fitTapsOnce = (pairs) => {
+    const times = pairs.map(pair => pair[1]), index = pairs.map(pair => pair[0]);
+    const n = times.length; if (n < 4) return null;
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    times.forEach((t, j) => { const i = index[j]; sx += i; sy += t; sxx += i * i; sxy += i * t; });
+    const slope = (n * sxy - sx * sy) / (n * sxx - sx * sx), intercept = (sy - slope * sx) / n;
+    if (!(slope > 0.25 && slope < 1.5)) return null;   // 40-240 beats per minute
+    let err = 0; times.forEach((t, j) => { const d = t - (intercept + slope * index[j]); err += d * d; });
+    const rms = Math.sqrt(err / n);
+    // Recorded music almost always has a whole-number tempo; a few taps cannot measure
+    // the decimals, and a tiny tempo error drifts off the beat over a long song.
+    let bpm = 60 / slope, anchor = intercept;
+    if (Math.abs(bpm - Math.round(bpm)) < 0.45) {
+      bpm = Math.round(bpm);
+      const beat = 60 / bpm; let sum = 0; times.forEach((t, j) => { sum += t - beat * index[j]; });
+      anchor = sum / n;
+    }
+    return {bpm, anchor: Math.max(0, anchor), rms, rawBeat: slope, rawAnchor: intercept, steady: rms < Math.max(0.05, 0.12 * slope)};
+  };
+  const renderBeat = () => {
+    const videoId = parseVideoId(url.value), saved = beats[videoId];
+    const n = taps.length;
+    let text = saved ? `\u2705 リズム登録済み（1分間に約${Math.round(saved.bpm)}拍）。写真が拍に合わせて切り替わります。`
+      : '曲を再生して、手拍子のつもりで拍ごとに16回以上タップすると、写真の切り替えが曲のリズムに合います。';
+    beatSave.hidden = true;
+    if (n > 0 && n < 16) text = `タップ ${n}回（あと${16 - n}回）`;
+    else if (n >= 16 && tapFit && tapFit.steady) { text = `1分間に約${Math.round(tapFit.bpm)}拍です（${n}回）。` + (n < 32 ? '32回まで続けると、曲の最後までずれにくくなります。' : '十分な回数です。'); beatSave.hidden = false; }
+    else if (n >= 16) text = 'タップの間隔がそろっていません。曲に合わせて、もう一度最初からタップしてください。';
+    beatState.textContent = text;
+    beatRemove.hidden = !saved || n > 0;
+  };
+  const onBeatTap = (event) => {
+    event.preventDefault(); showError();
+    const now = audioNow();
+    if (now === null || !isPlaying()) { showError('先に「開始から聴く」で曲を再生してください。'); return; }
+    if (taps.length && (now - taps[taps.length - 1] > 2.5 || now <= taps[taps.length - 1])) taps = [];
+    if (taps.length >= 16 && tapFit && !tapFit.steady) taps = [];
+    taps.push(now); if (taps.length > 64) taps = taps.slice(-64);
+    tapFit = fitTaps(taps);
+    beatTap.classList.add('is-hit'); setTimeout(() => beatTap.classList.remove('is-hit'), 90);
+    renderBeat();
+  };
+  beatTap.addEventListener('pointerdown', onBeatTap);
+  const sendBeat = (bpm, anchor) => {
+    draft.url = url.value.trim(); saveDraft();
+    setTriggerValue('editor_action', {action: 'beat', youtube_url: draft.url, start_seconds: draft.start, end_seconds: draft.end,
+      bpm, beat_anchor: anchor, token: `${Date.now()}:${Math.random()}`});
+  };
+  const onBeatClick = (event) => {
+    const button = event.target.closest('button[data-beat]');
+    if (!button || !root.contains(button)) return;
+    event.preventDefault(); event.stopPropagation();
+    if (button.dataset.beat === 'save' && tapFit && tapFit.steady) sendBeat(tapFit.bpm, tapFit.anchor);
+    else if (button.dataset.beat === 'remove') sendBeat(0, 0);
+  };
+  root.addEventListener('click', onBeatClick, true);
   const requestAudioFocus = () => {
     try { if (nativeToken && window.BurariAudio && typeof window.BurariAudio.requestFocus === 'function') window.BurariAudio.requestFocus(nativeToken); } catch (_) {}
   };
@@ -23690,6 +23805,7 @@ export default function(component) {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; }
     try { if (player && player.destroy) player.destroy(); } catch (_) {}
     player = null; playerReady = false; playerVideoId = ''; stopAt = null;
+    previewIframe = null; clockBase = null; taps = []; tapFit = null;
   };
   // Open (or reuse) the player for the URL currently in the field, then seek/play.
   const openPreview = (from, play, until) => {
@@ -23712,6 +23828,7 @@ export default function(component) {
     frame.allow = 'autoplay; encrypted-media; picture-in-picture';
     frame.setAttribute('playsinline', '');
     previewFrame.replaceChildren(frame);
+    previewIframe = frame; renderBeat();
     loadApi().then((YT) => {
       if (disposed || playerVideoId !== videoId) return;
       player = new YT.Player(frame, {
@@ -23753,8 +23870,8 @@ export default function(component) {
     if (remembered && remembered === parseVideoId(url.value)) openPreview(draft.start, false, null);
   } catch (_) {}
   root.addEventListener('click',onClick);url.addEventListener('input',onInput);pad.addEventListener('keydown',onKey);
-  render();
-  return ()=>{disposed=true;destroyPlayer();saveDraft();root.removeEventListener('click',onPreviewClick,true);root.removeEventListener('click',onClick);url.removeEventListener('input',onInput);pad.removeEventListener('keydown',onKey);};
+  render(); renderBeat();
+  return ()=>{disposed=true;clearInterval(clockPoll);window.removeEventListener('message',onPlayerMessage);beatTap.removeEventListener('pointerdown',onBeatTap);root.removeEventListener('click',onBeatClick,true);destroyPlayer();saveDraft();root.removeEventListener('click',onPreviewClick,true);root.removeEventListener('click',onClick);url.removeEventListener('input',onInput);pad.removeEventListener('keydown',onKey);};
 }
 """
 
@@ -23930,14 +24047,29 @@ def _render_music_editor_v469(month_key, youtube_url, start_seconds, end_seconds
               "start_seconds": max(0, int(start_seconds)), "end_seconds": max(1, int(end_seconds)),
               "revision": int(st.session_state.get(f"_music_editor_revision_v469_{month_key}") or 0),
               "movie_save": bool(movie_save),
+              "beats": {vid: {"bpm": b["bpm"], "anchor": b["anchor"]} for vid, b in get_music_beats_v665().items()},
               "native_bridge_token": str(_query_param_scalar("native_bridge_token") or "")},
         key=key, on_editor_action_change=lambda: None,
     )
     payload = getattr(result, "editor_action", None)
-    if not isinstance(payload, dict) or str(payload.get("action") or "") not in {"apply", "apply_save", "guess", "save", "clear"}:
+    if not isinstance(payload, dict) or str(payload.get("action") or "") not in {"apply", "apply_save", "guess", "save", "clear", "beat"}:
         return {}
     token = str(payload.get("token") or "")
     if not token or token == st.session_state.get(key + "_consumed"):
+        return {}
+    if payload["action"] == "beat":
+        # v665: tempo registration is its own tiny save; it is not a music/movie action.
+        st.session_state[key + "_consumed"] = token
+        try:
+            saved_beat = save_music_beat_v665(
+                parse_youtube_video_id(payload.get("youtube_url")), payload.get("bpm"), payload.get("beat_anchor"))
+            if saved_beat:
+                st.success(f"リズムを登録しました（1分間に約{round(float(saved_beat['bpm']))}拍）。この曲では写真が拍に合わせて切り替わります。")
+            else:
+                st.info("リズムの登録を消しました。")
+        except Exception as exc:
+            st.warning("リズムを登録できませんでした。もう一度お試しください。")
+            _perf_log_v457("music_editor:beat_save_error", duration_ms=0, meta={"error_type": type(exc).__name__}, force=True)
         return {}
     try:
         start = max(0, min(999999999, int(payload.get("start_seconds") or 0)))
@@ -23959,6 +24091,64 @@ def _movie_save_available_v664(review):
 
 def _movie_save_request_key_v664(month_key):
     return f"_movie_save_request_v664_{month_key}"
+
+
+def _music_beats_session_key_v665():
+    return f"_music_beats_v665_{current_family_key()}_{current_member_key()}"
+
+
+def _normalize_music_beats_v665(raw):
+    """{video_id: {"bpm", "anchor", "updated_at"}} with sane tempos only."""
+    beats = {}
+    for video_id, value in (raw.items() if isinstance(raw, dict) else []):
+        video_id = str(video_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,15}", video_id) or not isinstance(value, dict):
+            continue
+        try:
+            bpm = float(value.get("bpm") or 0)
+            anchor = float(value.get("anchor") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (40 <= bpm <= 240) or not (0 <= anchor < 86400):
+            continue
+        beats[video_id] = {"bpm": round(bpm, 3), "anchor": round(anchor, 3),
+                           "updated_at": str(value.get("updated_at") or "")[:40]}
+    return beats
+
+
+def get_music_beats_v665():
+    """Tapped tempo per YouTube video. Lives beside the song library (same sentinel row)."""
+    key = _music_beats_session_key_v665()
+    if not isinstance(st.session_state.get(key), dict):
+        try:
+            get_saved_music_library(force=True)
+        except Exception:
+            return {}
+    value = st.session_state.get(key)
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def save_music_beat_v665(video_id, bpm, anchor):
+    """Register (40-240 BPM) or remove (any other bpm) the tempo of one video."""
+    video_id = str(video_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,15}", video_id):
+        raise ValueError("YouTube URLを確認できません。")
+    items = get_saved_music_library(force=True)
+    beats = dict(st.session_state.get(_music_beats_session_key_v665()) or {})
+    try:
+        bpm = float(bpm or 0)
+        anchor = float(anchor or 0)
+    except (TypeError, ValueError):
+        bpm, anchor = 0.0, 0.0
+    if 40 <= bpm <= 240 and 0 <= anchor < 86400:
+        beats[video_id] = {"bpm": bpm, "anchor": anchor, "updated_at": now_jst().isoformat()}
+    else:
+        beats.pop(video_id, None)
+    if len(beats) > 200:
+        newest = sorted(beats.items(), key=lambda pair: str(pair[1].get("updated_at") or ""), reverse=True)[:200]
+        beats = dict(newest)
+    _write_saved_music_library(items, beats=beats)
+    return get_music_beats_v665().get(video_id) or {}
 
 
 def get_saved_music_library(force=False):
@@ -23998,10 +24188,12 @@ def get_saved_music_library(force=False):
         items.append(item)
     items = _sorted_music_library_v469(items)
     st.session_state[cache_key] = items
+    st.session_state[_music_beats_session_key_v665()] = _normalize_music_beats_v665(
+        review_json.get("beats") if isinstance(review_json, dict) else {})
     return list(items)
 
 
-def _write_saved_music_library(items):
+def _write_saved_music_library(items, beats=None):
     normalized = []
     seen = set()
     for raw in list(items or [])[:50]:
@@ -24017,7 +24209,7 @@ def _write_saved_music_library(items):
     client = supabase_client()
     existing = (
         _diag_invoke_v640('execute:_write_saved_music_library:L19184', lambda: (client.table(MONTHLY_TABLE)
-        .select("id")
+        .select("id,review_json")
         .eq("family_key", current_family_key())
         .eq("member_key", current_member_key())
         .eq("review_month", MUSIC_LIBRARY_REVIEW_DATE)
@@ -24026,11 +24218,16 @@ def _write_saved_music_library(items):
     )
     row = (existing.data or [None])[0]
     now_value = now_jst().isoformat()
+    # v665: the tapped tempos share this row; a song-list write must never drop them.
+    if beats is None:
+        stored_json = (row or {}).get("review_json") or {}
+        beats = stored_json.get("beats") if isinstance(stored_json, dict) else {}
+    beats = _normalize_music_beats_v665(beats)
     payload = {
         "family_key": current_family_key(),
         "member_key": current_member_key(),
         "review_month": MUSIC_LIBRARY_REVIEW_DATE,
-        "review_json": {"_record_type": "music_library", "items": normalized},
+        "review_json": {"_record_type": "music_library", "items": normalized, "beats": beats},
         "updated_at": now_value,
     }
     if row:
@@ -24047,6 +24244,7 @@ def _write_saved_music_library(items):
         _diag_invoke_v640('execute:_write_saved_music_library:L19212', lambda: (client.table(MONTHLY_TABLE).insert(payload).execute()))
     normalized = _sorted_music_library_v469(normalized)
     st.session_state[_music_library_session_key()] = normalized
+    st.session_state[_music_beats_session_key_v665()] = beats
     return normalized
 
 
@@ -28041,6 +28239,16 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
     # A delayed current voice may finish after BGM, but no unseen photos start then.
     display_ms = max(2000, int(round(duration_seconds * 1000.0 / max(1, len(photo_items)))))
     period_label_escaped = html.escape(str(period_label or "振り返り"))
+    # v665: tapped tempo of this song (0 = not registered -> timing exactly as before).
+    beat_seconds, beat_anchor_seconds = 0.0, 0.0
+    try:
+        _beat = get_music_beats_v665().get(video_id) or {}
+        if _beat:
+            beat_seconds = round(60.0 / float(_beat["bpm"]), 6)
+            beat_anchor_seconds = round(float(_beat["anchor"]), 3)
+    except Exception:
+        beat_seconds, beat_anchor_seconds = 0.0, 0.0
+    beat_meta_text = f"／リズム同期（1分間に約{round(60.0 / beat_seconds)}拍）" if beat_seconds else ""
     curation_button_html = ""
     if curation_toggle:
         curation_nonce = int(st.session_state.get("_replay_curation_nonce_v663") or 0)
@@ -28234,7 +28442,7 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
           {curation_button_html}
         </div>
       </div>
-      <div class="burari-replay-meta">音楽区間：{_format_music_time_v472(start_seconds)}〜{_format_music_time_v472(end_seconds)} ／ 写真 {len(photo_items)}枚 ／ 再生ごとに自動調整（最低2.0秒・声付きは声が終わるまで）／音楽区間は設定どおり</div>
+      <div class="burari-replay-meta">音楽区間：{_format_music_time_v472(start_seconds)}〜{_format_music_time_v472(end_seconds)} ／ 写真 {len(photo_items)}枚 ／ 再生ごとに自動調整（最低2.0秒・声付きは声が終わるまで）／音楽区間は設定どおり{beat_meta_text}</div>
       <div class="burari-replay-player-wrap">
         <div class="burari-replay-player-label">YouTube 音楽</div>
         <div id="burariReplayPlayer"></div>
@@ -28357,6 +28565,68 @@ function burariStartSlideVoiceV469() {{
       const burariEndSeconds = {end_seconds};
       const burariStrictEndSeconds = burariEndSeconds;
       const burariMinimumDisplayMs = 2000;
+      // v665: beat grid of the song, in seconds of the YouTube video.
+      const burariBeatSecondsV665 = {beat_seconds};
+      const burariBeatAnchorV665 = {beat_anchor_seconds};
+      let burariBeatClockBaseV665 = null;
+      window.addEventListener('message', (event) => {{
+        if (!burariBeatSecondsV665) return;
+        let frame = null;
+        try {{ frame = burariPlayer && burariPlayer.getIframe ? burariPlayer.getIframe() : null; }} catch (_) {{}}
+        if (!frame || event.source !== frame.contentWindow) return;
+        let message = event.data;
+        if (typeof message === 'string') {{ try {{ message = JSON.parse(message); }} catch (_) {{ return; }} }}
+        const seconds = message && message.info && message.info.currentTime;
+        if (typeof seconds === 'number' && Number.isFinite(seconds)) burariBeatClockBaseV665 = {{t: seconds, at: performance.now()}};
+      }});
+      let burariBeatLastRawV665 = null;
+      if (burariBeatSecondsV665) setInterval(() => {{
+        let raw = NaN;
+        try {{ raw = Number(burariPlayer && burariPlayer.getCurrentTime ? burariPlayer.getCurrentTime() : NaN); }} catch (_) {{}}
+        if (!Number.isFinite(raw) || raw === burariBeatLastRawV665) return;
+        burariBeatLastRawV665 = raw;
+        if (!burariBeatClockBaseV665 || performance.now() - burariBeatClockBaseV665.at > 120) burariBeatClockBaseV665 = {{t: raw, at: performance.now()}};
+      }}, 40);
+      // YouTube reports its position only a few times per second. Run the clock
+      // forward between reports so a cut is aimed at the beat, not at the last report.
+      function burariBeatClockSecondsV665() {{
+        const coarse = burariPlaybackClockSeconds();
+        let playing = false;
+        try {{ playing = Boolean(burariPlayer && burariPlayer.getPlayerState && burariPlayer.getPlayerState() === 1); }} catch (_) {{}}
+        if (burariBeatClockBaseV665 && playing) {{
+          const age = (performance.now() - burariBeatClockBaseV665.at) / 1000;
+          const estimate = burariBeatClockBaseV665.t + age;
+          if (age >= 0 && age < 1.5 && Math.abs(estimate - coarse) < 0.6) return estimate;
+        }}
+        return coarse;
+      }}
+      function burariBeatUsableV665() {{
+        return burariBeatSecondsV665 > 0 && !burariMusicWindowEnded && !burariMusicSourceEnded && !burariWaitingForRequestedPosition;
+      }}
+      const burariBeatLeadMsV665 = 30;  // image swap + paint
+      // Move a planned photo change onto the beat grid without going below the photo's
+      // own minimum (2.0 s, or the length of its voice).
+      function burariSnapToBeatMsV665(plannedMs, minimumMs) {{
+        if (!burariBeatUsableV665()) return plannedMs;
+        const now = burariBeatClockSecondsV665();
+        const step = burariBeatSecondsV665 * (plannedMs / 1000 >= burariBeatSecondsV665 * 4 ? 2 : 1);
+        let cut = burariBeatAnchorV665 + Math.round((now + plannedMs / 1000 - burariBeatAnchorV665) / step) * step;
+        // Too early for this photo: take the first single beat after its minimum instead.
+        if ((cut - now) * 1000 < minimumMs + burariBeatLeadMsV665) {{
+          cut = burariBeatAnchorV665 + Math.ceil((now + (minimumMs + burariBeatLeadMsV665) / 1000 - burariBeatAnchorV665) / burariBeatSecondsV665) * burariBeatSecondsV665;
+        }}
+        if (cut > burariStrictEndSeconds - 0.05) return plannedMs;
+        return (cut - now) * 1000 - burariBeatLeadMsV665;
+      }}
+      // After a voice ends: how long until the next beat (0 = change now).
+      function burariMsToNextBeatV665() {{
+        if (!burariBeatUsableV665()) return 0;
+        const now = burariBeatClockSecondsV665();
+        const step = burariBeatSecondsV665;
+        const cut = burariBeatAnchorV665 + Math.ceil((now + 0.08 - burariBeatAnchorV665) / step) * step;
+        if (cut > burariStrictEndSeconds - 0.05) return 0;
+        return Math.max(0, (cut - now) * 1000 - burariBeatLeadMsV665);
+      }}
       const burariConfiguredDurationMs = {duration_seconds * 1000};
       const burariVoiceAutoDelayMs = 180;
       const burariVoiceTimingSafetyMs = 120;
@@ -28861,7 +29131,14 @@ function burariStartSlideVoiceV469() {{
           }} catch (_) {{}}
         }}
         if (burariStatus && statusText) burariStatus.textContent = statusText;
-        if (burariSlideAdvancePending && burariSlideLoopStarted) burariCompleteCurrentSlide();
+        if (burariSlideAdvancePending && burariSlideLoopStarted) {{
+          // v665: the voice has ended; change the photo on the next beat of the song.
+          const beatWaitMs = (burariReplayPlaybackActive && !burariSequenceComplete) ? burariMsToNextBeatV665() : 0;
+          if (beatWaitMs > 20) {{
+            burariSlideAdvancePending = false;
+            burariScheduleNextSlide(beatWaitMs);
+          }} else burariCompleteCurrentSlide();
+        }}
         else burariMaybeFinishReplay();
       }}
 
@@ -29731,7 +30008,7 @@ function burariStartSlideVoiceV469() {{
         const requestedOverride = hasOverride ? Number(overrideMs) : NaN;
         const plannedMs = Number.isFinite(requestedOverride) && requestedOverride >= 0
           ? Math.max(0, requestedOverride)
-          : Math.max(currentMinimumMs, fallbackMs);
+          : burariSnapToBeatMsV665(Math.max(currentMinimumMs, fallbackMs), currentMinimumMs);
         burariPausedSlideRemainingMs = null;
         burariCurrentSlidePlannedMs = plannedMs;
         burariCurrentSlideStartClockSeconds = burariPlaybackClockSeconds();
