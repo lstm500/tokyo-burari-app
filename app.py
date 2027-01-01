@@ -1,3 +1,4 @@
+# v668: Rhythm panel shows its build number; taps are taken from pointer/touch/mouse/click (deduplicated) and only a 4 s pause restarts the count.
 # v667: Rhythm taps no longer reset when YouTube reports its position rarely: the beat clock runs on the device clock, aligned to YouTube.
 # v666: Rhythm can be registered on the finished movie itself: a "リズムを合わせる" panel under 再生 (tap while the movie plays).
 # v665: Rhythm sync. Tap the beat once per song in the music editor; replay photo cuts then land on the beat (after a voice ends, on the next beat).
@@ -120,7 +121,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v667"
+APP_BUILD = "v668"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -28252,6 +28253,7 @@ _REPLAY_BEAT_PANEL_HTML_V666 = """
       <button id="burariBeatRemove" type="button" hidden>登録を消す</button>
       <button id="burariBeatClose" type="button">とじる</button>
     </div>
+    <div id="burariBeatBuild" style="margin-top:.35rem;text-align:right;font-size:10px;opacity:.55;">__BUILD__</div>
   </div>
 </div>
 """
@@ -28319,23 +28321,34 @@ _REPLAY_BEAT_PANEL_JS_V666 = r"""
     saveButton.hidden = true; removeButton.hidden = true;
     try { send({video_id: videoId, bpm, anchor}); } catch (_) { sent = false; render('登録できませんでした。もう一度お試しください。'); }
   };
-  tap.addEventListener('pointerdown', (event) => {
-    event.preventDefault();
+  // v668: some WebViews do not deliver every pointerdown. Accept whichever press event
+  // arrives first and ignore the echoes of the same press.
+  // One press arrives as pointerdown -> touchstart -> (release) mousedown -> click.
+  // A later kind shortly after an earlier kind is the same press; anything else is new.
+  const pressOrder = {pointerdown: 0, touchstart: 1, mousedown: 2, click: 3};
+  let lastPressAt = -1e9, lastPressKind = 99;
+  const onTapPress = (event) => {
+    const pressedAt = performance.now(), kind = pressOrder[event.type];
+    const echo = kind > lastPressKind && pressedAt - lastPressAt < 700;
+    lastPressKind = kind;
+    if (echo) return;
+    lastPressAt = pressedAt;
     if (sent) return;
     if (!playing()) { taps = []; fit = null; render('先に「▶ 再生」でムービーを再生してください。音楽が流れている間だけタップできます。'); return; }
     // v667: gaps are judged on the device clock; a song clock that did not move
     // forward is repaired from the device clock instead of discarding the taps.
     const tappedAt = performance.now();
     let now = burariBeatClockSecondsV665();
-    if (taps.length && tappedAt - lastTapAt > 2500) taps = [];
+    if (taps.length && tappedAt - lastTapAt > 4000) taps = [];
     if (taps.length >= 16 && fit && !fit.steady) taps = [];
     if (taps.length && !(now > taps[taps.length - 1] + 0.05)) now = taps[taps.length - 1] + (tappedAt - lastTapAt) / 1000;
     lastTapAt = tappedAt;
     taps.push(now); if (taps.length > 64) taps = taps.slice(-64);
-    fit = fitAll(taps);
+    try { fit = fitAll(taps); } catch (_) { fit = null; }
     tap.classList.add('is-hit'); setTimeout(() => tap.classList.remove('is-hit'), 90);
     render();
-  });
+  };
+  for (const name of ['pointerdown', 'touchstart', 'mousedown', 'click']) tap.addEventListener(name, onTapPress, {passive: true});
   openButton.addEventListener('click', () => { panel.hidden = false; render(); });
   document.getElementById('burariBeatClose').addEventListener('click', () => { panel.hidden = true; taps = []; fit = null; render(); });
   saveButton.addEventListener('click', () => { if (fit && fit.steady) submit(fit.bpm, fit.anchor); });
@@ -28434,7 +28447,8 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
     beat_panel_html = (
         _REPLAY_BEAT_PANEL_HTML_V666
         .replace("__VIDEO_ID__", html.escape(str(video_id), quote=True))
-        .replace("__BPM__", str(round(60.0 / beat_seconds, 3)) if beat_seconds else "0"))
+        .replace("__BPM__", str(round(60.0 / beat_seconds, 3)) if beat_seconds else "0")
+        .replace("__BUILD__", html.escape(str(APP_BUILD))))
     curation_button_html = ""
     if curation_toggle:
         curation_nonce = int(st.session_state.get("_replay_curation_nonce_v663") or 0)
