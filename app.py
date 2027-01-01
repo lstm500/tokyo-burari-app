@@ -1,3 +1,4 @@
+# v682: Replay plan counts each photo at the time it really takes on the tapped pace (was 2.0s, so 130+ were planned and under 100 shown), and picks photos evenly across the whole period instead of at random.
 # v681: Rhythm: the tapped pace is nudged onto the song - to the nearest whole number of song beats (1, 2, 3, 4, 6, 8 beats or half a beat) when the song tempo is known and the hand is within 12% of it.
 # v680: Rhythm follows the hand: the pace you tap is the pace of the flash and of the photo changes (never doubled). Each photo still gets its minimum time; it changes on the first tapped-pace beat after that.
 # v679: Rhythm: the song tempo is looked up on the web in the background and used at once (photos and the flashing button follow it with no taps); taps only place the beat. Slow taps (every 2 beats) are read. The panel says what to do and shows progress. AI tags 赤ちゃん/乳児/幼児 are merged into 子ども.
@@ -134,7 +135,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v681"
+APP_BUILD = "v682"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -29281,6 +29282,15 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
 // Older voice notes can lack duration metadata and Android WebView can occasionally fail
 // a metadata-only probe even though the same clip plays normally. Keep those photos
 // eligible at the 2-second floor; actual playback holds the still until the voice ends.
+// v682: the time one photo really takes. With a tapped pace, a photo changes only on
+// that pace, so its time is a whole number of paces (same rule as burariSnapToBeatMsV665).
+function burariSlideCostMsV682(minimumMs) {{
+  let pace = 0;
+  try {{ pace = (burariBeatSecondsV665 > 0 && !burariMusicWindowEnded && !burariMusicSourceEnded) ? burariBeatSecondsV665 * 1000 : 0; }} catch (_) {{ pace = 0; }}
+  if (!pace) return minimumMs;
+  const floorMs = (minimumMs <= burariMinimumDisplayMs ? minimumMs * 0.8 : minimumMs) + burariBeatLeadMsV665 + 40;
+  return Math.ceil(floorMs / pace) * pace;
+}}
 function burariChooseSlidesV469(source, knownDurations, budgetMs, randomFn = Math.random) {{
   const budget = Math.max(0, Number(budgetMs) || 0);
   let unknown = 0, tooLong = 0;
@@ -29297,24 +29307,29 @@ function burariChooseSlidesV469(source, knownDurations, budgetMs, randomFn = Mat
       }}
     }}
     if (minimum > budget) {{tooLong += 1; return;}}
-    candidates.push({{item, minimum, position}});
+    candidates.push({{item, minimum, position, cost: burariSlideCostMsV682(minimum)}});
   }});
-  const total = candidates.reduce((sum, entry) => sum + entry.minimum, 0);
+  const total = candidates.reduce((sum, entry) => sum + entry.cost, 0);
   const randomized = total > budget;
   let selected = candidates;
   if (randomized) {{
-    const shuffled = candidates.slice();
-    for (let i = shuffled.length - 1; i > 0; i -= 1) {{
-      const j = Math.floor(Math.max(0, Math.min(.999999999999, Number(randomFn()) || 0)) * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }}
-    let remaining = budget;
+    // v682: as many photos as really fit, taken evenly from the whole period: the list
+    // (oldest to newest) is cut into equal parts and one photo is drawn from each part.
+    // Which photo of a part is shown still changes from play to play.
+    const count = candidates.length;
+    let parts = Math.min(count, Math.max(1, Math.floor(budget / (total / count))));
     selected = [];
-    for (const entry of shuffled) {{
-      if (entry.minimum <= remaining) {{selected.push(entry); remaining -= entry.minimum;}}
+    for (; parts >= 1; parts -= 1) {{
+      const pick = [];
+      let sum = 0;
+      for (let part = 0; part < parts; part += 1) {{
+        const from = Math.floor(part * count / parts), to = Math.max(from + 1, Math.floor((part + 1) * count / parts));
+        const roll = Math.max(0, Math.min(.999999999999, Number(randomFn()) || 0));
+        const entry = candidates[from + Math.floor(roll * (to - from))];
+        pick.push(entry); sum += entry.cost;
+      }}
+      if (sum <= budget) {{ selected = pick; break; }}
     }}
-    // Random SELECTION, original chronological DISPLAY order.
-    selected.sort((a, b) => a.position - b.position);
   }}
   return {{slides:selected.map(entry => entry.item), minimums:selected.map(entry => entry.minimum),
     randomized, unknown, tooLong, minimumTotal:selected.reduce((sum, entry) => sum + entry.minimum, 0)}};
