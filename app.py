@@ -1,3 +1,4 @@
+# v670: Rhythm taps use the touch time reported by the device (not the time the busy page got to handle it); a readable tempo can always be registered.
 # v669: Rhythm taps are read tolerantly: uneven hand taps, a skipped beat or a double tap no longer block registration.
 # v668: Rhythm panel shows its build number; taps are taken from pointer/touch/mouse/click (deduplicated) and only a 4 s pause restarts the count.
 # v667: Rhythm taps no longer reset when YouTube reports its position rarely: the beat clock runs on the device clock, aligned to YouTube.
@@ -122,7 +123,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v669"
+APP_BUILD = "v670"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -23469,7 +23470,13 @@ function burariFitBeatTapsV669(taps) {
   const offset = median(taps.map(tap => tap.s - tap.p));     // device clock -> song clock
   let songAnchor = anchor + offset; const beat = 60 / bpm;
   if (songAnchor < 0) songAnchor += Math.ceil(-songAnchor / beat) * beat;
-  return {bpm, anchor: songAnchor, steady, used: kept.length};
+  return {bpm, anchor: songAnchor, steady, used: kept.length, total: pairs.length, beat: line.slope, spread: rms / line.slope};
+}
+// v670: the moment the finger touched, as reported by the device. While the page is busy
+// (decoding the next photo), the handler runs late; the event's own timestamp does not.
+function burariTapTimeMsV670(event) {
+  const handled = performance.now(), stamped = Number(event && event.timeStamp);
+  return (Number.isFinite(stamped) && stamped > 0 && stamped <= handled + 5 && handled - stamped < 1500) ? stamped : handled;
 }
 """
 
@@ -23494,8 +23501,8 @@ _MUSIC_EDITOR_HTML_V469 = """
         <button type="button" data-preview="stop">■ 止める</button>
       </div>
       <div class="music-beat">
-        <div class="music-beat-state"></div>
         <button type="button" data-beat="tap" class="music-beat-tap">\U0001f941 \u66f2\u306e\u30ea\u30ba\u30e0\u306b\u5408\u308f\u305b\u3066<br>\u3053\u3053\u3092\u30bf\u30c3\u30d7</button>
+        <div class="music-beat-state"></div>
         <div class="music-beat-actions"><button type="button" data-beat="save" class="music-beat-save" hidden>\u3053\u306e\u30ea\u30ba\u30e0\u3092\u767b\u9332</button><button type="button" data-beat="remove" hidden>\u30ea\u30ba\u30e0\u306e\u767b\u9332\u3092\u6d88\u3059</button></div>
       </div>
       <div class="music-preview-hint">動画の再生バーで聴きたい位置へ動かせます。「開始から聴く」は終了の位置で自動的に止まります。</div>
@@ -23568,7 +23575,7 @@ _MUSIC_EDITOR_CSS_V469 = """
 .music-editor-469 .music-save-movie {width:100%;min-height:52px;margin-bottom:8px;font-size:16px;font-weight:750;color:white;background:#16a34a;border-color:#16a34a;}
 .music-editor-469 .music-save-movie[hidden] {display:none;}
 .music-editor-469 .music-beat {margin:10px 0 4px;padding:10px;border:1px dashed rgba(128,128,128,.45);border-radius:12px;}
-.music-editor-469 .music-beat-state {font-size:13px;line-height:1.5;margin-bottom:6px;}
+.music-editor-469 .music-beat-state {font-size:13px;line-height:1.5;margin-top:6px;min-height:4.5em;}
 .music-editor-469 .music-beat-tap {width:100%;min-height:64px;font-size:15px;font-weight:750;line-height:1.35;touch-action:manipulation;user-select:none;-webkit-user-select:none;}
 .music-editor-469 .music-beat-tap.is-hit {background:#fde68a;}
 .music-editor-469 .music-beat-actions {display:flex;gap:8px;margin-top:8px;}
@@ -23764,16 +23771,20 @@ export default function(component) {
     // v669: what matters for an exact tempo is how long the tapping lasts (15 seconds).
     const span = n > 1 ? taps[n - 1].p - taps[0].p : 0, enough = span >= 15 && n >= 12;
     if (n > 0 && !enough) text = `タップ ${n}回。そのまま続けてください（あと約${Math.max(1, Math.ceil(15 - span))}秒）`;
-    else if (enough && tapFit && tapFit.steady) { text = `読み取れました：1分間に約${Math.round(tapFit.bpm)}拍。「このリズムを登録」を押してください。`; beatSave.hidden = false; }
-    else if (enough) text = `まだリズムを読み取れていません（${n}回）。止めずに、曲に合わせてタップを続けてください。`;
+    else if (enough && tapFit) {
+      text = `読み取れました：1分間に約${Math.round(tapFit.bpm)}拍。「このリズムを登録」を押してください。` + (tapFit.steady ? '' : '（タップにばらつきがあります。続けてタップすると正確になります）');
+      beatSave.hidden = false;
+    }
+    else if (enough) text = `タップの間隔が広すぎるか狭すぎます（${n}回）。曲の拍に合わせて、続けてタップしてください。`;
     beatState.textContent = text;
     beatRemove.hidden = !saved || n > 0;
   };
   const onBeatTap = (event) => {
     event.preventDefault(); showError();
-    const tappedAt = performance.now();
+    const tappedAt = burariTapTimeMsV670(event);
     let now = audioNow();
     if (now === null || !isPlaying()) { showError('先に「開始から聴く」で曲を再生してください。'); return; }
+    now -= (performance.now() - tappedAt) / 1000;
     if (taps.length && tappedAt - lastTapAt > 4000) taps = [];
     lastTapAt = tappedAt;
     taps.push({p: tappedAt / 1000, s: now}); if (taps.length > 80) taps = taps.slice(-80);
@@ -23791,7 +23802,8 @@ export default function(component) {
     const button = event.target.closest('button[data-beat]');
     if (!button || !root.contains(button)) return;
     event.preventDefault(); event.stopPropagation();
-    if (button.dataset.beat === 'save' && tapFit && tapFit.steady) sendBeat(tapFit.bpm, tapFit.anchor);
+    if (performance.now() - lastTapAt < 700) return;   // the release of a rhythm tap
+    if (button.dataset.beat === 'save' && tapFit) sendBeat(tapFit.bpm, tapFit.anchor);
     else if (button.dataset.beat === 'remove') sendBeat(0, 0);
   };
   root.addEventListener('click', onBeatClick, true);
@@ -28266,7 +28278,9 @@ _REPLAY_BEAT_PANEL_HTML_V666 = """
   #burariBeatOpen.burari-beat-on {background:#14532d;}
   #burariBeatPanel {margin-top:.5rem;padding:.6rem;border-radius:14px;background:rgba(255,255,255,.1);color:#fff;}
   #burariBeatPanel[hidden] {display:none;}
-  #burariBeatState {font-size:13px;line-height:1.5;margin-bottom:.5rem;}
+  /* v670: the tap button comes first and the text below keeps a fixed height, so the
+     button never moves under the finger while the message changes. */
+  #burariBeatState {font-size:13px;line-height:1.5;margin-top:.5rem;min-height:4.5em;}
   #burariBeatTap {width:100%;min-height:72px;border-radius:14px !important;background:#fde68a;color:#422006;font-size:15px !important;line-height:1.35;touch-action:manipulation;user-select:none;-webkit-user-select:none;}
   #burariBeatTap.is-hit {background:#f59e0b;}
   .burari-beat-actions {display:flex;gap:.4rem;margin-top:.5rem;}
@@ -28277,14 +28291,14 @@ _REPLAY_BEAT_PANEL_HTML_V666 = """
 <div class="burari-beat" id="burariBeat" data-video-id="__VIDEO_ID__" data-bpm="__BPM__">
   <button id="burariBeatOpen" type="button"></button>
   <div id="burariBeatPanel" hidden>
-    <div id="burariBeatState"></div>
     <button id="burariBeatTap" type="button">&#129345; 曲のリズムに合わせて<br>ここをタップ</button>
+    <div id="burariBeatState"></div>
     <div class="burari-beat-actions">
       <button id="burariBeatSave" type="button" hidden>このリズムを登録</button>
       <button id="burariBeatRemove" type="button" hidden>登録を消す</button>
       <button id="burariBeatClose" type="button">とじる</button>
     </div>
-    <div id="burariBeatBuild" style="margin-top:.35rem;text-align:right;font-size:10px;opacity:.55;">__BUILD__</div>
+    <div id="burariBeatBuild" data-build="__BUILD__" style="margin-top:.35rem;text-align:right;font-size:10px;opacity:.55;">__BUILD__</div>
   </div>
 </div>
 """
@@ -28315,9 +28329,15 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
     // v669: what matters for an exact tempo is how long the tapping lasts (15 seconds).
     const span = n > 1 ? taps[n - 1].p - taps[0].p : 0, enough = span >= 15 && n >= 12;
     if (n > 0 && !enough) text = `タップ ${n}回。そのまま続けてください（あと約${Math.max(1, Math.ceil(15 - span))}秒）`;
-    else if (enough && fit && fit.steady) { text = `読み取れました：1分間に約${Math.round(fit.bpm)}拍。「このリズムを登録」を押してください。`; saveButton.hidden = false; }
-    else if (enough) text = `まだリズムを読み取れていません（${n}回）。止めずに、曲に合わせてタップを続けてください。`;
+    else if (enough && fit) {
+      // v670: never block. An uneven reading is still offered, with an honest note.
+      text = `読み取れました：1分間に約${Math.round(fit.bpm)}拍。「このリズムを登録」を押してください。` + (fit.steady ? '' : '（タップにばらつきがあります。続けてタップすると正確になります）');
+      saveButton.hidden = false;
+    }
+    else if (enough) text = `タップの間隔が広すぎるか狭すぎます（${n}回）。曲の拍に合わせて、続けてタップしてください。`;
     state.textContent = message || text;
+    const build = document.getElementById('burariBeatBuild');
+    if (build) build.textContent = `${build.dataset.build || ''}` + (fit ? `・${n}回／間隔${fit.beat.toFixed(2)}秒／ばらつき${Math.round(fit.spread * 100)}%／採用${fit.used}/${fit.total}` : (n ? `・${n}回` : ''));
     removeButton.hidden = !savedBpm || n > 0;
     grow();
   };
@@ -28338,17 +28358,18 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
   const pressOrder = {pointerdown: 0, touchstart: 1, mousedown: 2, click: 3};
   let lastPressAt = -1e9, lastPressKind = 99;
   const onTapPress = (event) => {
-    const pressedAt = performance.now(), kind = pressOrder[event.type];
+    const pressedAt = burariTapTimeMsV670(event), kind = pressOrder[event.type];
     const echo = kind > lastPressKind && pressedAt - lastPressAt < 700;
     lastPressKind = kind;
     if (echo) return;
     lastPressAt = pressedAt;
     if (sent) return;
-    if (!playing()) { taps = []; fit = null; render('先に「▶ 再生」でムービーを再生してください。音楽が流れている間だけタップできます。'); return; }
-    // v667: gaps are judged on the device clock; a song clock that did not move
-    // forward is repaired from the device clock instead of discarding the taps.
-    const tappedAt = performance.now();
-    const now = burariBeatClockSecondsV665();
+    let active = false;
+    try { active = Boolean(burariReplayPlaybackActive && !burariMusicWindowEnded && !burariMusicSourceEnded); } catch (_) {}
+    if (!active) { taps = []; fit = null; render('先に「▶ 再生」でムービーを再生してください。音楽が流れている間だけタップできます。'); return; }
+    // The tap is timed by the device clock; the song position is derived from it.
+    const tappedAt = pressedAt;
+    const now = burariBeatClockSecondsV665() - (performance.now() - tappedAt) / 1000;
     if (taps.length && tappedAt - lastTapAt > 4000) taps = [];
     lastTapAt = tappedAt;
     taps.push({p: tappedAt / 1000, s: now}); if (taps.length > 80) taps = taps.slice(-80);
@@ -28358,9 +28379,12 @@ _REPLAY_BEAT_PANEL_JS_V666 = _BEAT_FIT_JS_V669 + r"""
   };
   for (const name of ['pointerdown', 'touchstart', 'mousedown', 'click']) tap.addEventListener(name, onTapPress, {passive: true});
   openButton.addEventListener('click', () => { panel.hidden = false; render(); });
-  document.getElementById('burariBeatClose').addEventListener('click', () => { panel.hidden = true; taps = []; fit = null; render(); });
-  saveButton.addEventListener('click', () => { if (fit && fit.steady) submit(fit.bpm, fit.anchor); });
-  removeButton.addEventListener('click', () => submit(0, 0));
+  document.getElementById('burariBeatClose').addEventListener('click', () => {
+    if (performance.now() - lastPressAt < 700) return;   // the release of a rhythm tap, not a real "close"
+    panel.hidden = true; taps = []; fit = null; render();
+  });
+  saveButton.addEventListener('click', () => { if (performance.now() - lastPressAt >= 700 && fit) submit(fit.bpm, fit.anchor); });
+  removeButton.addEventListener('click', () => { if (performance.now() - lastPressAt >= 700) submit(0, 0); });
   render();
 })();
 """
