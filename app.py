@@ -1,3 +1,4 @@
+# v663: Replay player gets a "厳選モード" button beside 再生/最初から; the MP4 "スマホに保存" block and the big curation box are removed.
 # v662: The YouTube song search is folded by default; a button shows/hides it, and it closes after a song is picked.
 # v661: Search YouTube by song or artist name inside the music settings (YouTube Data API; needs YOUTUBE_API_KEY).
 # v660: AI-tag review picks tags with tap-only chips (no on-screen keyboard); less-used tags sit in a fold-out.
@@ -115,7 +116,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v662"
+APP_BUILD = "v663"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -25842,59 +25843,68 @@ def apply_replay_photo_curation(scope_key, all_photo_items):
     return curated or list(all_photo_items or []), state
 
 
-def render_replay_photo_curation_controls(scope_key, period_label, bundle, all_photo_items):
-    state = get_replay_photo_curation(scope_key)
-    active_count = len(state.get("selected_photo_ids") or [])
-    total_count = len(all_photo_items or [])
-    target_count = replay_photo_curation_target_count(total_count)
-    with st.container(border=True):
-        st.markdown("#### ✨ 写真厳選モード")
-        if state.get("active") and active_count:
-            st.success(f"厳選中です。{total_count}枚から {active_count}枚を表示しています。")
-        cols = st.columns(3)
-        with cols[0]:
-            if st.button("✨ 写真厳選モードにする", key=f"replay_curation_on_{scope_key}", type="primary", use_container_width=True):
-                try:
-                    with st.spinner("写真を厳選しています…"):
-                        payload = generate_replay_photo_curation(scope_key, period_label, bundle, max_selected=target_count)
-                    count = len(payload.get("selected_photo_ids") or [])
-                    if count:
-                        st.success(f"{count}枚を厳選しました。")
-                    else:
-                        st.warning("厳選できる写真が見つかりませんでした。")
-                    st.rerun()
-                except Exception as exc:
-                    st.error("写真を厳選できませんでした。")
-                    with st.expander("保護者向け詳細"):
-                        st.code(str(exc))
-        with cols[1]:
-            if st.button("↻ もう一度厳選", key=f"replay_curation_retry_{scope_key}", use_container_width=True, disabled=not bool(all_photo_items)):
-                try:
-                    with st.spinner("写真を厳選しています…"):
-                        payload = generate_replay_photo_curation(scope_key, period_label, bundle, max_selected=target_count)
-                    count = len(payload.get("selected_photo_ids") or [])
-                    if count:
-                        st.success(f"{count}枚を選び直しました。")
-                    st.rerun()
-                except Exception as exc:
-                    st.error("写真を厳選できませんでした。")
-                    with st.expander("保護者向け詳細"):
-                        st.code(str(exc))
-        with cols[2]:
-            if st.button("すべての写真に戻す", key=f"replay_curation_clear_{scope_key}", use_container_width=True, disabled=not bool(state.get("active"))):
-                clear_replay_photo_curation(scope_key)
-                st.success("通常表示に戻しました。")
-                st.rerun()
+REPLAY_CURATION_TOGGLE_KEY_V663 = "replay_curation_toggle_v663"
 
-        picks = [x for x in (state.get("picks") or []) if isinstance(x, dict)]
-        if picks:
-            with st.expander("厳選した写真の理由を見る"):
-                category_names = {1: "① カメラ目線", 2: "② 夢中・頑張り中", 3: "③ 絆", 4: "★ お気に入り"}
-                for idx, pick in enumerate(picks, start=1):
-                    label = category_names.get(int(pick.get("category") or 0), "② 夢中・頑張り中")
-                    reason = str(pick.get("reason") or "").strip() or "-"
-                    caption = str(pick.get("caption") or "").strip()
-                    st.markdown(f"- {idx}. {label} / {caption} / 理由: {reason}")
+
+def _replay_curation_request_v663(scope_key, action):
+    st.session_state["_replay_curation_request_v663"] = {"scope": str(scope_key), "action": str(action)}
+
+
+def _handle_replay_curation_request_v663(scope_key, period_label, bundle, all_photo_items):
+    """Run a pending on/off/retry request *before* the player is built, so one tap is one rerun."""
+    request = st.session_state.get("_replay_curation_request_v663")
+    if not isinstance(request, dict) or str(request.get("scope")) != str(scope_key):
+        return
+    st.session_state.pop("_replay_curation_request_v663", None)
+    # Rebuild the player iframe even when nothing changed, so its button never stays "busy".
+    st.session_state["_replay_curation_nonce_v663"] = int(st.session_state.get("_replay_curation_nonce_v663") or 0) + 1
+    action = str(request.get("action") or "toggle")
+    state = get_replay_photo_curation(scope_key)
+    if action == "toggle" and state.get("active"):
+        clear_replay_photo_curation(scope_key)
+        st.toast("すべての写真に戻しました。")
+        return
+    total_count = len(all_photo_items or [])
+    try:
+        with st.spinner("写真を厳選しています…"):
+            payload = generate_replay_photo_curation(
+                scope_key, period_label, bundle,
+                max_selected=replay_photo_curation_target_count(total_count))
+        count = len(payload.get("selected_photo_ids") or [])
+        if count:
+            st.toast(f"{total_count}枚から {count}枚を厳選しました。")
+        else:
+            st.warning("厳選できる写真が見つかりませんでした。")
+    except Exception as exc:
+        st.error("写真を厳選できませんでした。")
+        with st.expander("保護者向け詳細"):
+            st.code(str(exc))
+
+
+def render_replay_photo_curation_controls(scope_key, period_label, bundle, all_photo_items):
+    """v663: the on/off switch lives in the player; only the extras for an active curation stay here."""
+    state = get_replay_photo_curation(scope_key)
+    # Clicked from the player's "厳選モード" button (kept out of sight by CSS).
+    st.button(
+        "✨ 厳選モード", key=REPLAY_CURATION_TOGGLE_KEY_V663,
+        on_click=_replay_curation_request_v663, args=(scope_key, "toggle"))
+    st.markdown(
+        f'<style>[class*="st-key-{REPLAY_CURATION_TOGGLE_KEY_V663}"]{{display:none !important;}}</style>',
+        unsafe_allow_html=True)
+    if not (state.get("active") and state.get("selected_photo_ids")):
+        return
+    st.button(
+        "↻ もう一度厳選", key=f"replay_curation_retry_{scope_key}", use_container_width=True,
+        on_click=_replay_curation_request_v663, args=(scope_key, "retry"))
+    picks = [x for x in (state.get("picks") or []) if isinstance(x, dict)]
+    if picks:
+        with st.expander("厳選した写真の理由を見る"):
+            category_names = {1: "① カメラ目線", 2: "② 夢中・頑張り中", 3: "③ 絆", 4: "★ お気に入り"}
+            for idx, pick in enumerate(picks, start=1):
+                label = category_names.get(int(pick.get("category") or 0), "② 夢中・頑張り中")
+                reason = str(pick.get("reason") or "").strip() or "-"
+                caption = str(pick.get("caption") or "").strip()
+                st.markdown(f"- {idx}. {label} / {caption} / 理由: {reason}")
 
 
 def render_replay_voice_embed_section(scope_key, photo_items, photo_row_map):
@@ -27993,7 +28003,7 @@ def render_replay_download_controls(period_label, playback, photo_items, display
     st.caption("YouTube音声はMP4には含まれません。")
 
 
-def render_monthly_replay_player(period_label, review, playback, photo_items, curated_mode=False):
+def render_monthly_replay_player(period_label, review, playback, photo_items, curated_mode=False, curation_toggle=False):
     photo_items = sorted(
         [_replay_full_photo_meta_v621(item) for item in (photo_items or [])],
         key=_replay_capture_key_v650,
@@ -28013,6 +28023,13 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
     # A delayed current voice may finish after BGM, but no unseen photos start then.
     display_ms = max(2000, int(round(duration_seconds * 1000.0 / max(1, len(photo_items)))))
     period_label_escaped = html.escape(str(period_label or "振り返り"))
+    curation_button_html = ""
+    if curation_toggle:
+        curation_nonce = int(st.session_state.get("_replay_curation_nonce_v663") or 0)
+        curation_button_html = (
+            f'<button id="burariReplayCurate" type="button" data-nonce="{curation_nonce}"'
+            + (' class="burari-curate-on">✨ 厳選を解除' if curated_mode else '>✨ 厳選モード')
+            + '</button>')
     is_tag_review = isinstance(review, dict) and str(review.get("_review_scope_type") or "") in {"tag", "ai_tag"}
     replay_kicker = "タグで振り返り" if is_tag_review else "まとめた期間の振り返り"
     replay_alt = "タグ別の振り返り写真" if is_tag_review else "期間の振り返り写真"
@@ -28143,6 +28160,8 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
       #burariReplayStart.burari-state-interrupt {{ background: #dc2626; color: #fff; }}
       #burariReplayStart.burari-state-resume {{ background: #16a34a; color: #fff; }}
       #burariReplayAgain {{ background: #e5edf8; color: #123; }}
+      #burariReplayCurate {{ background: #fff4d6; color: #5b3a00; }}
+      #burariReplayCurate.burari-curate-on {{ background: #f59e0b; color: #fff; }}
       .burari-replay-controls button:disabled {{
         cursor: wait;
         opacity: .58;
@@ -28194,6 +28213,7 @@ def render_monthly_replay_player(period_label, review, playback, photo_items, cu
         <div class="burari-replay-controls">
           <button id="burariReplayStart" class="burari-state-play" type="button" disabled>音楽準備中…</button>
           <button id="burariReplayAgain" type="button" disabled>↻ 最初から</button>
+          {curation_button_html}
         </div>
       </div>
       <div class="burari-replay-meta">音楽区間：{_format_music_time_v472(start_seconds)}〜{_format_music_time_v472(end_seconds)} ／ 写真 {len(photo_items)}枚 ／ 再生ごとに自動調整（最低2.0秒・声付きは声が終わるまで）／音楽区間は設定どおり</div>
@@ -29935,6 +29955,23 @@ function burariStartSlideVoiceV469() {{
 
       document.getElementById('burariReplayStart').addEventListener('click', burariHandleMainReplayButton);
       document.getElementById('burariReplayAgain').addEventListener('click', burariActuallyStart);
+      // v663: the curation switch is a Streamlit button in the page; this button presses it.
+      const burariCurateButton = document.getElementById('burariReplayCurate');
+      if (burariCurateButton) burariCurateButton.addEventListener('click', () => {{
+        let target = null;
+        try {{
+          target = window.parent.document.querySelector('[class*="st-key-{REPLAY_CURATION_TOGGLE_KEY_V663}"] button');
+        }} catch (_) {{}}
+        if (!target) {{
+          burariCurateButton.textContent = '画面を更新してください';
+          return;
+        }}
+        const label = burariCurateButton.textContent;
+        burariCurateButton.disabled = true;
+        burariCurateButton.textContent = burariCurateButton.classList.contains('burari-curate-on') ? '戻しています…' : '厳選しています…';
+        setTimeout(() => {{ burariCurateButton.disabled = false; burariCurateButton.textContent = label; }}, 120000);
+        target.click();
+      }});
       if (burariVoiceButton) burariVoiceButton.addEventListener('click', () => {{
         if (burariVoiceAutoTimer) {{
           clearTimeout(burariVoiceAutoTimer);
@@ -29946,13 +29983,7 @@ function burariStartSlideVoiceV469() {{
     </script>
     """
     st.components.v1.html(component_html, height=1180, scrolling=False)
-    render_replay_download_controls(
-        period_label,
-        playback,
-        photo_items,
-        display_ms,
-        duration_seconds,
-    )
+    # v663: the "スマホに保存" (MP4 export) block was removed from the replay screen.
 
 
 
@@ -30422,6 +30453,7 @@ def render_monthly_replay_section(month_key, period_label, bundle, review):
         st.info("この期間には再生に使える写真がありません。")
         return False
 
+    _handle_replay_curation_request_v663(month_key, period_label, bundle, all_photo_items)
     photo_items, curation_state = apply_replay_photo_curation(month_key, all_photo_items)
     if curation_state.get("active") and photo_items:
         st.caption(f"写真厳選モード：{len(all_photo_items)}枚のうち {len(photo_items)}枚を表示中")
@@ -30456,6 +30488,7 @@ def render_monthly_replay_section(month_key, period_label, bundle, review):
     render_monthly_replay_player(
         period_label, review, effective_playback, photo_items,
         curated_mode=bool(curation_state.get("active")),
+        curation_toggle=True,
     )
 
     render_replay_photo_curation_controls(month_key, period_label, bundle, all_photo_items)
