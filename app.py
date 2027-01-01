@@ -1,3 +1,4 @@
+# v661: Search YouTube by song or artist name inside the music settings (YouTube Data API; needs YOUTUBE_API_KEY).
 # v660: AI-tag review picks tags with tap-only chips (no on-screen keyboard); less-used tags sit in a fold-out.
 # v659: Music editor gains an in-panel YouTube preview: listen, mark start/end from the current position, audition the chosen range.
 # v658: Photo library can be sorted newest-first or oldest-first (list and enlarged modes).
@@ -113,7 +114,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v660"
+APP_BUILD = "v661"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -1169,6 +1170,9 @@ GPS_TRACK_STORAGE_MIME = "application/json" if GPS_TRACK_BUCKET != PHOTO_BUCKET 
 GPS_NATIVE_TRACK_TABLE_V338 = "burari_gps_track_points_v338"
 HOTPEPPER_API_KEY = str(secret("HOTPEPPER_API_KEY", "") or "").strip()
 GOOGLE_PLACES_API_KEY = str(secret("GOOGLE_PLACES_API_KEY", secret("GOOGLE_MAPS_API_KEY", "")) or "").strip()
+# v661: song search. A dedicated key is preferred; an unrestricted Google key in the
+# same project also works once "YouTube Data API v3" is enabled for it.
+YOUTUBE_API_KEY = str(secret("YOUTUBE_API_KEY", "") or "").strip() or GOOGLE_PLACES_API_KEY
 USE_FAST_MODE = str(secret("USE_FAST_MODE", "true")).lower() in {"1", "true", "yes", "on"}
 try:
     VIDEO_STORAGE_QUOTA_MB = max(0, int(str(secret("VIDEO_STORAGE_QUOTA_MB", "0") or "0").strip()))
@@ -23748,6 +23752,149 @@ export default function(component) {
 """
 
 
+class YouTubeSearchError_v661(Exception):
+    """Carries a message that is safe to show to the user."""
+
+
+def _youtube_duration_seconds_v661(value):
+    """ISO 8601 duration (PT3M45S, PT1H2M, P0D) -> seconds; 0 when unknown (e.g. live)."""
+    match = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", str(value or "").strip())
+    if not match:
+        return 0
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _youtube_api_get_v661(resource, params):
+    request = Request(
+        f"https://www.googleapis.com/youtube/v3/{resource}?" + urlencode({**params, "key": YOUTUBE_API_KEY}),
+        headers={"Accept": "application/json", "User-Agent": "TokyoBurariMusicSearch/1.0"},
+    )
+    try:
+        with _diag_invoke_v640(f'http:_youtube_api_get_v661:{resource}', lambda: (urlopen(request, timeout=8))) as response:
+            data = json.loads(response.read().decode("utf-8", "ignore"))
+    except HTTPError as exc:
+        reason = ""
+        try:
+            detail = json.loads(exc.read().decode("utf-8", "ignore"))
+            errors = ((detail.get("error") or {}).get("errors") or [{}])
+            reason = str((errors[0] or {}).get("reason") or (detail.get("error") or {}).get("status") or "")
+        except Exception:
+            reason = ""
+        if reason in {"quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "RESOURCE_EXHAUSTED"}:
+            raise YouTubeSearchError_v661("今日の検索回数の上限に達しました（YouTube側の上限は1日100回です）。明日またお試しください。") from exc
+        if exc.code in {400, 401, 403}:
+            raise YouTubeSearchError_v661(
+                "YouTube検索用のキーが使えませんでした。Google Cloud で「YouTube Data API v3」が有効か、"
+                f"キーの制限を確認してください。（{exc.code} {reason or 'error'}）") from exc
+        raise YouTubeSearchError_v661(f"YouTubeの検索に失敗しました。（{exc.code}）") from exc
+    except (URLError, TimeoutError, OSError, ValueError) as exc:
+        raise YouTubeSearchError_v661("YouTubeに接続できませんでした。通信状況を確認して、もう一度お試しください。") from exc
+    return data if isinstance(data, dict) else {}
+
+
+def search_youtube_music_v661(query, max_results=8):
+    """Embeddable videos for a free-text query: one search call plus one cheap detail call."""
+    query = " ".join(str(query or "").split())[:100]
+    if not query:
+        return []
+    if not YOUTUBE_API_KEY:
+        raise YouTubeSearchError_v661("曲の検索には設定が必要です（Streamlit Secrets に YOUTUBE_API_KEY を登録）。")
+    found = _youtube_api_get_v661("search", {
+        "part": "snippet", "type": "video", "videoEmbeddable": "true", "q": query,
+        "maxResults": max(1, min(10, int(max_results))), "regionCode": "JP", "relevanceLanguage": "ja",
+    })
+    items = []
+    for row in found.get("items") or []:
+        row = row if isinstance(row, dict) else {}
+        video_id = parse_youtube_video_id(str((row.get("id") or {}).get("videoId") or ""))
+        snippet = row.get("snippet") or {}
+        if not video_id or str(snippet.get("liveBroadcastContent") or "none") != "none":
+            continue
+        thumbs = snippet.get("thumbnails") or {}
+        thumb = str(((thumbs.get("medium") or thumbs.get("default") or {}).get("url")) or "")
+        items.append({
+            "video_id": video_id,
+            "youtube_url": youtube_watch_url(video_id),
+            "title": html.unescape(str(snippet.get("title") or "")).strip()[:200],
+            "author_name": html.unescape(str(snippet.get("channelTitle") or "")).strip()[:120],
+            "thumbnail": thumb if thumb.startswith("https://i.ytimg.com/") else "",
+            "duration_seconds": 0,
+        })
+    if items:
+        try:
+            details = _youtube_api_get_v661("videos", {
+                "part": "contentDetails", "id": ",".join(item["video_id"] for item in items)})
+            lengths = {
+                str(row.get("id") or ""): _youtube_duration_seconds_v661((row.get("contentDetails") or {}).get("duration"))
+                for row in details.get("items") or [] if isinstance(row, dict)
+            }
+            for item in items:
+                item["duration_seconds"] = int(lengths.get(item["video_id"]) or 0)
+        except YouTubeSearchError_v661:
+            pass  # song lengths are a convenience; the results are still usable
+    return items
+
+
+def _render_music_search_v661(scope):
+    """Search box + result list. Returns the picked result (dict) on the run it is tapped."""
+    suffix = hashlib.sha256(f"{current_family_key()}|{current_member_key()}|{scope}".encode("utf-8")).hexdigest()[:16]
+    results_key = f"_music_search_results_v661_{suffix}"
+    with st.form(key=f"music_search_form_v661_{suffix}", clear_on_submit=False, border=False):
+        query = st.text_input(
+            "曲名やアーティスト名でさがす", key=f"music_search_query_v661_{suffix}",
+            placeholder="例：さんぽ となりのトトロ", max_chars=100)
+        submitted = st.form_submit_button("🔍 YouTubeでさがす", use_container_width=True)
+    if submitted:
+        cleaned = " ".join(str(query or "").split())
+        if not cleaned:
+            st.warning("さがしたい曲名やアーティスト名を入力してください。")
+        else:
+            cache = st.session_state.setdefault("_music_search_cache_v661", {})
+            try:
+                if cleaned not in cache:
+                    with st.spinner("YouTubeでさがしています…"):
+                        cache[cleaned] = search_youtube_music_v661(cleaned)
+                    while len(cache) > 20:
+                        cache.pop(next(iter(cache)))
+                st.session_state[results_key] = {"query": cleaned, "items": list(cache[cleaned])}
+            except YouTubeSearchError_v661 as exc:
+                st.session_state.pop(results_key, None)
+                st.warning(str(exc))
+    found = st.session_state.get(results_key)
+    if not isinstance(found, dict):
+        return None
+    items = [item for item in found.get("items") or [] if isinstance(item, dict)]
+    if not items:
+        st.info(f"「{found.get('query')}」に合う、アプリ内で再生できる動画が見つかりませんでした。")
+        return None
+    st.caption(f"「{found.get('query')}」の検索結果 {len(items)}件。使いたい曲の「この曲を使う」を押してください。")
+    picked = None
+    for item in items:
+        length = _format_music_time_v472(item.get("duration_seconds")) if item.get("duration_seconds") else "長さ不明"
+        thumb = html.escape(str(item.get("thumbnail") or ""), quote=True)
+        image = (f'<img src="{thumb}" alt="" loading="lazy" style="width:96px;aspect-ratio:16/9;object-fit:cover;'
+                 'border-radius:8px;flex:0 0 auto;">') if thumb else ""
+        with st.container(border=True):
+            st.markdown(
+                '<div style="display:flex;gap:10px;align-items:center;">' + image +
+                '<div style="min-width:0;font-size:.9rem;line-height:1.4;">'
+                f'<div style="font-weight:700;overflow-wrap:anywhere;">{html.escape(str(item.get("title") or "YouTube動画"))}</div>'
+                f'<div style="opacity:.72;font-size:.8rem;">{html.escape(str(item.get("author_name") or ""))}・{length}</div>'
+                '</div></div>', unsafe_allow_html=True)
+            if st.button("この曲を使う", key=f"music_search_pick_v661_{suffix}_{item.get('video_id')}", use_container_width=True):
+                picked = dict(item)
+    if picked:
+        st.session_state.pop(results_key, None)
+    return picked
+
+
+def _music_search_default_window_v661(item):
+    """Start at the top; default to the first minute (or the whole clip if shorter)."""
+    length = int((item or {}).get("duration_seconds") or 0)
+    return 0, max(2, min(60, length)) if length else 60
+
+
 @st.cache_resource(show_spinner=False)
 def _music_editor_component_v469():
     return st.components.v2.component("burari_music_editor_v659", html=_MUSIC_EDITOR_HTML_V469,
@@ -30029,6 +30176,25 @@ def render_monthly_music_settings(month_key, bundle, review, expanded=True):
 
     with st.container(border=True):
         st.markdown("#### B. 新しい音楽を使う")
+
+        search_notice = st.session_state.pop(f"_music_search_notice_v661_{month_key}", None)
+        picked_song = _render_music_search_v661(month_key)
+        if picked_song:
+            picked_start, picked_end = _music_search_default_window_v661(picked_song)
+            st.session_state[pending_override_key] = {
+                url_key: str(picked_song.get("youtube_url") or ""),
+                start_key: picked_start,
+                end_key: picked_end,
+                reason_key: "",
+                confidence_key: "",
+                title_key: str(picked_song.get("title") or ""),
+            }
+            st.session_state[f"_music_search_notice_v661_{month_key}"] = (
+                f"『{picked_song.get('title') or '選んだ曲'}』を入力しました。"
+                "下の「▶ この曲を聴きながら決める」で聴いて、使う部分を決めてください。")
+            st.rerun()
+        if search_notice:
+            st.success(search_notice)
 
         editor = _render_music_editor_v469(
             month_key, st.session_state.get(url_key, ""),
@@ -60469,7 +60635,25 @@ def _random_replay_items_v473(state):
 
 def _random_music_library_editor_v473():
     """Register a song in the existing library, never in a synthetic monthly movie."""
-    action = _render_music_editor_v469("random_library_v473", "", 0, 60, mode="library")
+    pick_key = "_random_music_pick_v661"
+    picked_song = _render_music_search_v661("random_library_v473")
+    if picked_song:
+        picked_start, picked_end = _music_search_default_window_v661(picked_song)
+        st.session_state[pick_key] = {
+            "youtube_url": str(picked_song.get("youtube_url") or ""),
+            "start_seconds": picked_start, "end_seconds": picked_end,
+            "title": str(picked_song.get("title") or ""),
+        }
+        revision_key = "_music_editor_revision_v469_random_library_v473"
+        st.session_state[revision_key] = int(st.session_state.get(revision_key) or 0) + 1
+        st.rerun()
+    pick = st.session_state.get(pick_key)
+    pick = pick if isinstance(pick, dict) else {}
+    if pick.get("title"):
+        st.success(f"『{pick['title']}』を入力しました。下の「▶ この曲を聴きながら決める」で聴いて、使う部分を決めてください。")
+    action = _render_music_editor_v469(
+        "random_library_v473", str(pick.get("youtube_url") or ""),
+        int(pick.get("start_seconds") or 0), int(pick.get("end_seconds") or 60), mode="library")
     if not action or action.get("action") != "save":
         return
     video_id = parse_youtube_video_id(action.get("youtube_url"))
@@ -60485,6 +60669,7 @@ def _random_music_library_editor_v473():
         _perf_log_v457("random_replay:music_save_error", duration_ms=0,
                        meta={"error_type": type(exc).__name__}, force=True)
         return
+    st.session_state.pop("_random_music_pick_v661", None)
     _reset_random_replay_v473()
     st.rerun(scope="app")
 
