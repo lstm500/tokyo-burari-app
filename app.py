@@ -1,3 +1,4 @@
+# v660: AI-tag review picks tags with tap-only chips (no on-screen keyboard); less-used tags sit in a fold-out.
 # v659: Music editor gains an in-panel YouTube preview: listen, mark start/end from the current position, audition the chosen range.
 # v658: Photo library can be sorted newest-first or oldest-first (list and enlarged modes).
 # v657: Photo library shows up to 100 photos per page and adds direct page-jump controls.
@@ -112,7 +113,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v659"
+APP_BUILD = "v660"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -22809,6 +22810,48 @@ def ordered_ai_review_tags(counts):
             tag,
         ),
     )
+
+
+AI_TAG_REVIEW_MAIN_CHIPS_V660 = 30
+
+
+def _render_ai_tag_picker_v660(available_tags, active_tags, counts):
+    """Tap-only tag chips: never opens the phone keyboard, unlike a search select.
+
+    The most-used tags (plus whatever is currently applied) are always visible;
+    the long tail is one tap away in a fold-out. Returns the chosen tags in the
+    same order as ``available_tags``.
+    """
+    available = list(available_tags or [])
+    active = [tag for tag in (active_tags or []) if tag in available]
+    main = available[:AI_TAG_REVIEW_MAIN_CHIPS_V660]
+    main += [tag for tag in active if tag not in main]
+    rest = [tag for tag in available if tag not in main]
+
+    def label(tag):
+        return f"{tag}（{int((counts or {}).get(tag) or 0)}枚）"
+
+    main_key, more_key = "ai_tag_review_chips_main_v660", "ai_tag_review_chips_more_v660"
+    # Whenever the applied tags change, show exactly those as selected. A tag applied
+    # from the fold-out moves up into the always-visible row, already highlighted.
+    signature = json.dumps([active, main], ensure_ascii=False)
+    if st.session_state.get("_ai_tag_review_chips_synced_v660") != signature:
+        st.session_state["_ai_tag_review_chips_synced_v660"] = signature
+        st.session_state[main_key] = list(active)
+        st.session_state[more_key] = []
+
+    chosen = list(st.pills(
+        "AIタグ（タップで選ぶ・もう一度タップで外す。複数選べます）",
+        main, selection_mode="multi", format_func=label, key=main_key,
+    ) or [])
+    if rest:
+        with st.expander(f"ほかのタグから選ぶ（{len(rest)}個）", expanded=False):
+            chosen += list(st.pills(
+                "ほかのAIタグ", rest, selection_mode="multi", format_func=label,
+                key=more_key, label_visibility="collapsed",
+            ) or [])
+    picked = set(chosen)
+    return [tag for tag in available if tag in picked]
 
 
 def _normalize_tag_review_selection(values):
@@ -48837,13 +48880,7 @@ def page_tag_review(embedded=False):
 
     with st.form("ai_tag_review_selection_form_v330", clear_on_submit=False, border=True):
         st.markdown("**振り返るAIタグを選ぶ**")
-        chosen_tags = st.multiselect(
-            "AIタグ（複数選択できます）",
-            available_tags,
-            default=active_tags,
-            format_func=lambda tag: f"{tag}（{int(counts.get(tag) or 0)}枚）",
-            key="ai_tag_review_multiselect_v330",
-        )
+        chosen_tags = _render_ai_tag_picker_v660(available_tags, active_tags, counts)
         match_label = st.radio(
             "複数タグのまとめ方",
             ["どれか1つでも含む", "すべて含む"],
