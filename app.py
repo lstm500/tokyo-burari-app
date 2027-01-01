@@ -1,3 +1,4 @@
+# v675: Saving the performance log looked for its download button in the outer page of Streamlit Cloud (the app runs in a frame there), never found it and timed out. It now looks in the page the app itself is in.
 # v674: Speed: the storage inventory (one list request per folder, 200+ in a row) has its own worker pool, so photo-URL signing and replay/tag/home reads no longer queue behind it.
 # v673: Rhythm needs about 20 seconds of tapping for a tempo that holds to the end of a 5-minute song (measured: 4 taps 15%, 8s 55-60%, 15s 90-97%, 20s 98-100%). The panel counts down, saves by itself at 20 seconds, and says so when a shorter tap was saved.
 # v672: Rhythm taps stay open for 8 seconds after the last tap (was 1.8s, shorter than one photo); closing the panel saves at once.
@@ -127,7 +128,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v674"
+APP_BUILD = "v675"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -4663,6 +4664,9 @@ export default function(component) {
   const registry=host.__burariExports640||(host.__burariExports640=new Map());
   let state=registry.get('performance');
   if(!state){state={pending:'',downloaded:''};registry.set('performance',state);}
+  // v675: on Streamlit Cloud the app runs inside a frame of an outer page. `host` (the
+  // outer page) keeps the shared log, but the download button is in the app's own page.
+  const doc=parentElement.ownerDocument||document, view=doc.defaultView||window;
   let observer=null,deadline=null,disposed=false;
   const stop=()=>{if(observer){observer.disconnect();observer=null;}if(deadline!==null){host.clearTimeout(deadline);deadline=null;}};
   const reset=data?.reset_token;
@@ -4671,7 +4675,7 @@ export default function(component) {
   if(data?.error_token&&data.error_token===state.pending){state.pending='';status.textContent='ログを出力できませんでした。もう一度押してください。';}
   const activate=()=>{
     if(disposed||!ready||ready!==state.pending||ready===state.downloaded)return false;
-    const target=host.document.querySelector('.st-key-perf_export_http_v643 button');
+    const target=doc.querySelector('.st-key-perf_export_http_v643 button');
     if(!target||target.disabled)return false;
     stop();
     // Commit only when the HTTP button exists. React may mount it after this component.
@@ -4682,12 +4686,12 @@ export default function(component) {
   if(ready&&ready===state.pending&&ready!==state.downloaded){
     status.textContent='保存の準備をしています…';
     if(!activate()){
-      observer=new host.MutationObserver(activate);
-      observer.observe(host.document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['disabled']});
+      observer=new view.MutationObserver(activate);
+      observer.observe(doc.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['disabled']});
       deadline=host.setTimeout(()=>{
         stop();if(disposed||state.pending!==ready)return;
         state.pending='';button.disabled=false;
-        host.document.getElementById('burari-perf-download-hide-v643')?.remove();
+        doc.getElementById('burari-perf-download-hide-v643')?.remove();
         status.textContent='自動保存を開始できませんでした。下の保存ボタンを押してください。';
         setTriggerValue('download_error',{token:ready,reason:'http_download_button_not_mounted'});
       },10000);
