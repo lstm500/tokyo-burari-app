@@ -1,3 +1,4 @@
+# v685: (1) Database calls could wait 40-60s for an answer that had already arrived: several threads shared one HTTP/2 connection. The connection now uses HTTP/1.1 with a pool (one connection per request in flight). (2) Replay: a mid-play re-plan no longer swaps the next photo for another one or throws away photos already loaded ahead (that left the old picture on screen while the counter moved on); two photos are loaded ahead.
 # v684: Saving a rhythm no longer redraws the page (it restarted the movie, and the restarted movie came up without the rhythm): the save runs in its own part of the page, and the player also keeps what was tapped on this page.
 # v683: Rhythm is kept for good: the panel checks that the save really arrived (and sends it again if not), a saved rhythm is picked up whenever the page gets it, two writers can no longer overwrite each other, and a rhythm tapped for 15s+ is not bent to a looked-up tempo that disagrees.
 # v682: Replay plan counts each photo at the time it really takes on the tapped pace (was 2.0s, so 130+ were planned and under 100 shown), and picks photos evenly across the whole period instead of at random.
@@ -137,7 +138,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v684"
+APP_BUILD = "v685"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -4119,7 +4120,22 @@ def supabase_client():
         from supabase import create_client as _create_client
     except Exception as exc:
         raise RuntimeError("Supabase ライブラリがありません。requirements.txt を確認してください。") from exc
-    return _create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
+    # v685: this one client is shared by every session and background worker. Its default
+    # transport is a single HTTP/2 connection, and with several threads on it a finished
+    # answer could sit unread until some other request woke the connection (seen:
+    # list_own_replay_movies answered by the database in 0.3s, returned after 40-66s).
+    # HTTP/1.1 with a connection pool gives every request in flight its own connection.
+    try:
+        import httpx as _httpx
+        from supabase import ClientOptions as _ClientOptions
+        _shared_http = _httpx.Client(
+            http2=False, follow_redirects=True,
+            timeout=_httpx.Timeout(120.0, connect=10.0),
+            limits=_httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=30.0),
+        )
+        return _create_client(SUPABASE_URL, SUPABASE_SECRET_KEY, options=_ClientOptions(httpx_client=_shared_http))
+    except Exception:
+        return _create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)   # older library: as before
 
 
 def now_jst():
@@ -29365,7 +29381,7 @@ function burariSlideCostMsV682(minimumMs) {{
   const floorMs = (minimumMs <= burariMinimumDisplayMs ? minimumMs * 0.8 : minimumMs) + burariBeatLeadMsV665 + 40;
   return Math.ceil(floorMs / pace) * pace;
 }}
-function burariChooseSlidesV469(source, knownDurations, budgetMs, randomFn = Math.random) {{
+function burariChooseSlidesV469(source, knownDurations, budgetMs, randomFn = Math.random, keepFirst = false) {{
   const budget = Math.max(0, Number(budgetMs) || 0);
   let unknown = 0, tooLong = 0;
   const candidates = [];
@@ -29393,13 +29409,22 @@ function burariChooseSlidesV469(source, knownDurations, budgetMs, randomFn = Mat
     const count = candidates.length;
     let parts = Math.min(count, Math.max(1, Math.floor(budget / (total / count))));
     selected = [];
+    // v685: during play (keepFirst) the photo that comes next - already loaded - stays
+    // next. The photos that have to go are taken from a place that differs each time
+    // (shift), so over a whole movie they come out evenly, not always from the newest end.
+    const shift = Math.max(0, Math.min(.999999999999, Number(randomFn()) || 0));
     for (; parts >= 1; parts -= 1) {{
       const pick = [];
       let sum = 0;
       for (let part = 0; part < parts; part += 1) {{
-        const from = Math.floor(part * count / parts), to = Math.max(from + 1, Math.floor((part + 1) * count / parts));
-        const roll = Math.max(0, Math.min(.999999999999, Number(randomFn()) || 0));
-        const entry = candidates[from + Math.floor(roll * (to - from))];
+        let entry;
+        if (keepFirst) {{
+          entry = candidates[part === 0 ? 0 : Math.min(count - 1, Math.floor((part + shift) * count / parts))];
+        }} else {{
+          const from = Math.floor(part * count / parts), to = Math.max(from + 1, Math.floor((part + 1) * count / parts));
+          const roll = Math.max(0, Math.min(.999999999999, Number(randomFn()) || 0));
+          entry = candidates[from + Math.floor(roll * (to - from))];
+        }}
         pick.push(entry); sum += entry.cost;
       }}
       if (sum <= budget) {{ selected = pick; break; }}
@@ -29666,9 +29691,10 @@ function burariStartSlideVoiceV469() {{
         preload.decoding = 'async';
         preload.src = url;
         burariPreloadedSlides.set(safeIndex, preload);
-        const keep = new Set([safeIndex, ((safeIndex + 1) % burariSlides.length)]);
+        // v685: the photo on screen is not needed again; keep what lies ahead.
+        const newest = Math.max(...Array.from(burariPreloadedSlides.keys()));
         for (const key of Array.from(burariPreloadedSlides.keys())) {{
-          if (!keep.has(key)) burariReleasePreload(key);
+          if (key < newest - 2) burariReleasePreload(key);
         }}
         return preload;
       }}
@@ -30046,7 +30072,7 @@ function burariStartSlideVoiceV469() {{
         burariSlideAdvancePending = false;
         const next = burariIndex + 1;
         const remaining = (burariMusicWindowEnded || burariMusicSourceEnded) ? 0 : Math.max(0, (burariStrictEndSeconds - burariPlaybackClockSeconds()) * 1000);
-        const plan = burariChooseSlidesV469(burariSlides.slice(next), burariKnownVoiceMsV469, remaining);
+        const plan = burariChooseSlidesV469(burariSlides.slice(next), burariKnownVoiceMsV469, remaining, Math.random, true);
         if (!plan.slides.length) {{
           burariSlides = burariSlides.slice(0, next);
           burariSlideMinimumMs = burariSlideMinimumMs.slice(0, next);
@@ -30056,8 +30082,10 @@ function burariStartSlideVoiceV469() {{
           return;
         }}
         if (plan.slides.length !== burariSlides.length - next) {{
-          for (const key of Array.from(burariPreloadedSlides.keys())) if (key >= next) burariReleasePreload(key);
-          burariSlides = burariSlides.slice(0, next).concat(plan.slides);
+          // v685: the next photo keeps its place, so what is already loaded for it is kept.
+          const thinned = burariSlides.slice(0, next).concat(plan.slides);
+          for (const key of Array.from(burariPreloadedSlides.keys())) if (key >= next && thinned[key] !== burariSlides[key]) burariReleasePreload(key);
+          burariSlides = thinned;
           burariSlideMinimumMs = burariSlideMinimumMs.slice(0, next).concat(plan.minimums);
         }}
         burariIndex = next;
@@ -30259,6 +30287,7 @@ function burariStartSlideVoiceV469() {{
           try {{
             if (applyFrame) burariApplySlideFrame(item, safeIndex, nextUrl);
             if (safeIndex + 1 < burariSlides.length) burariPreloadSlide(safeIndex + 1);
+            if (safeIndex + 2 < burariSlides.length) burariPreloadSlide(safeIndex + 2);   // v685: two ahead
           }} catch (error) {{
             console.warn('Burari replay frame update failed; continuing slideshow.', error);
           }} finally {{
