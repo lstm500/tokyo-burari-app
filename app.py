@@ -1,3 +1,4 @@
+# v687: Speed: opening a saved, family-shared tag movie whose photos had changed downloaded every photo in full, one after another, to refresh the shared copy (63 photos = 61s, page frozen on the previous movie). It now uses the framing already stored with each photo (or the first bytes of the file), like the player does.
 # v686: Speed (tag review / replay): the movie no longer re-reads from the database the photo rows that were read moments ago (was about 0.8s on every redraw; reused for up to 45s, cleared at once by any edit made in the app), and the photo list for tags is read in one request instead of two.
 # v685: (1) Database calls could wait 40-60s for an answer that had already arrived: several threads shared one HTTP/2 connection. The connection now uses HTTP/1.1 with a pool (one connection per request in flight). (2) Replay: a mid-play re-plan no longer swaps the next photo for another one or throws away photos already loaded ahead (that left the old picture on screen while the counter moved on); two photos are loaded ahead.
 # v684: Saving a rhythm no longer redraws the page (it restarted the movie, and the restarted movie came up without the rhythm): the save runs in its own part of the page, and the player also keeps what was tapped on this page.
@@ -139,7 +140,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v686"
+APP_BUILD = "v687"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -26837,6 +26838,18 @@ def build_monthly_family_share_photo_snapshot(bundle, limit=None):
     """Store lightweight references; current photo rows remain authoritative for tags."""
     photos, trip_map = _monthly_replay_selected_photos(bundle, limit=limit)
     photos = _refresh_replay_photo_metadata_v448(photos)
+    # v687: the same framing source as the player - the value saved with the photo, else
+    # the start of the file, and only as a last resort the whole photo (in parallel).
+    # Before, every photo was downloaded in full here, one at a time.
+    framing_started_v687 = time.perf_counter()
+    try:
+        framing_map_v687 = _replay_framing_map_v467(
+            [str(photo.get("storage_path") or "").strip() for photo in photos
+             if str(photo.get("storage_path") or "").strip()], photos=photos)
+    except Exception:
+        framing_map_v687 = {}
+    _perf_log_v457("share:snapshot_framing", started_at=framing_started_v687,
+                   meta={"photos": len(photos), "framed": len(framing_map_v687)}, force=True)
     snapshots = []
     for idx, photo in enumerate(photos, start=1):
         storage_path = str(photo.get("storage_path") or "").strip()
@@ -26845,7 +26858,7 @@ def build_monthly_family_share_photo_snapshot(bundle, limit=None):
         trip = trip_map.get(str(photo.get("trip_id")), {})
         emotion = photo_selected_tag_meta(photo)
         voice_meta = photo_voice_note_meta(photo)
-        framing = _replay_photo_framing_meta(storage_path)
+        framing = framing_map_v687.get(storage_path) or _replay_photo_framing_meta(storage_path)
         snapshots.append({
             "photo_id": str(photo.get("id") or ""),
             "storage_path": storage_path,
