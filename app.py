@@ -1,3 +1,4 @@
+# v686: Speed (tag review / replay): the movie no longer re-reads from the database the photo rows that were read moments ago (was about 0.8s on every redraw; reused for up to 45s, cleared at once by any edit made in the app), and the photo list for tags is read in one request instead of two.
 # v685: (1) Database calls could wait 40-60s for an answer that had already arrived: several threads shared one HTTP/2 connection. The connection now uses HTTP/1.1 with a pool (one connection per request in flight). (2) Replay: a mid-play re-plan no longer swaps the next photo for another one or throws away photos already loaded ahead (that left the old picture on screen while the counter moved on); two photos are loaded ahead.
 # v684: Saving a rhythm no longer redraws the page (it restarted the movie, and the restarted movie came up without the rhythm): the save runs in its own part of the page, and the player also keeps what was tapped on this page.
 # v683: Rhythm is kept for good: the panel checks that the save really arrived (and sends it again if not), a saved rhythm is picked up whenever the page gets it, two writers can no longer overwrite each other, and a rhythm tapped for 15s+ is not bent to a looked-up tempo that disagrees.
@@ -138,7 +139,7 @@ def _app_css_v473(markup, **_ignored):
 # Review menu-only update: 2026-09-19 JST
 GENERATED_UPDATE_JST = "2026-09-19T14:54:38+09:00"
 
-APP_BUILD = "v685"
+APP_BUILD = "v686"
 # v598: Passing the focus gate is mandatory before any weighted ranking or reroll.
 # Never fill the twenty-image target with focus-rejected candidates.
 # v597: Compare 30 FPS candidates across the whole saved video offline. Disk-backed
@@ -26111,6 +26112,35 @@ def _refresh_replay_photo_metadata_v448(photos):
     if isinstance(cached_rows_v561, list):
         return [dict(row) for row in cached_rows_v561]
 
+    # v686: the same rows were usually read from the database moments ago - by this
+    # function on the previous redraw, or by the photo list the movie was built from.
+    # Those copies are reused for up to 45 seconds. Both live in the account snapshot
+    # cache, which every edit made in this app clears at once, so a tag or feeling changed
+    # here still shows immediately; only a change made on another device can lag (<= 45s).
+    recent_key_v686 = _account_cache_key("replay_meta_v686", ids_key_v561)
+    try:
+        recent_rows_v686 = _session_cache_get(recent_key_v686, max_age_seconds=45)
+        if not isinstance(recent_rows_v686, list):
+            recent_rows_v686 = None
+            library_prefix_v686 = _account_cache_key("tag_photo_library", "")
+            for state_key_v686 in list(st.session_state.keys()):
+                if not str(state_key_v686).startswith(library_prefix_v686):
+                    continue
+                entry_v686 = st.session_state.get(state_key_v686)
+                if not isinstance(entry_v686, dict) or not (0 <= time.time() - float(entry_v686.get("at") or 0.0) <= 45):
+                    continue
+                by_id_v686 = {str(row.get("id") or ""): row for row in (entry_v686.get("value") or []) if isinstance(row, dict)}
+                if all(photo_id in by_id_v686 for photo_id in photo_ids):
+                    recent_rows_v686 = [dict(by_id_v686.get(str(photo.get("id") or "")) or photo) for photo in rows]
+                    break
+        if isinstance(recent_rows_v686, list) and len(recent_rows_v686) == len(rows):
+            run_cache_v561.setdefault("items", {})[ids_key_v561] = [dict(row) for row in recent_rows_v686]
+            _perf_log_v457("replay:refresh_photo_metadata", duration_ms=0, force=True,
+                           meta={"requested": len(photo_ids), "reused": True})
+            return [dict(row) for row in recent_rows_v686]
+    except Exception:
+        pass
+
     started = time.perf_counter()
     fresh_rows = []
     try:
@@ -26139,6 +26169,10 @@ def _refresh_replay_photo_metadata_v448(photos):
         )
         try:
             run_cache_v561.setdefault("items", {})[ids_key_v561] = [dict(row) for row in result]
+            for state_key_v686 in list(st.session_state.keys()):      # keep one set, not one per tag choice
+                if str(state_key_v686).startswith(_account_cache_key("replay_meta_v686", "")):
+                    st.session_state.pop(state_key_v686, None)
+            _session_cache_set(recent_key_v686, [dict(row) for row in result])
         except Exception:
             pass
         return result
@@ -32279,7 +32313,7 @@ def list_member_still_photos_for_tags(max_items=5000):
     if cached is not None:
         return cached
     started = time.perf_counter()
-    page_size = 400
+    page_size = 1000   # v686: one request for up to 1000 photos (was 400: two requests in a row for 439)
     offset = 0
     rows = []
     client = supabase_client()
